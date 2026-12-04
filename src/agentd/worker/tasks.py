@@ -1,6 +1,7 @@
 """Claim queued tasks, run the agent, and persist fenced state transitions."""
 
 import asyncio
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,6 +11,7 @@ from uuid import UUID
 import structlog
 from arq.connections import ArqRedis
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..agent.llm import LLM
@@ -24,6 +26,7 @@ from ..tools.builtin import build_default_registry
 from .local_llm import LocalLLM
 
 log = get_logger(__name__)
+HEARTBEAT_INTERVAL = 10
 
 
 class Cancelled(Exception):
@@ -66,6 +69,19 @@ async def _own_run(db: AsyncSession, task: Task) -> Task | None:
         )
         .with_for_update()
     )
+
+
+async def _heartbeat(maker: async_sessionmaker[AsyncSession], task: Task) -> None:
+    while True:
+        await asyncio.sleep(HEARTBEAT_INTERVAL)
+        try:
+            async with maker.begin() as db:
+                current = await _own_run(db, task)
+                if current is None:
+                    return
+                current.heartbeat_at = datetime.now(UTC)
+        except (SQLAlchemyError, OSError):
+            log.warning("task_heartbeat_failed", task_id=str(task.id), exc_info=True)
 
 
 async def _claim(
@@ -124,6 +140,7 @@ async def run_agent_task(ctx: dict[str, Any], task_id: str) -> None:
             await append_event(db, current, event_type, payload)
 
     set_trace_id(task.trace_id)
+    heartbeat = asyncio.create_task(_heartbeat(maker, task), name=f"heartbeat:{task_id}")
     try:
         with structlog.contextvars.bound_contextvars(trace_id=task.trace_id, task_id=task_id):
             try:
@@ -146,4 +163,7 @@ async def run_agent_task(ctx: dict[str, Any], task_id: str) -> None:
             else:
                 await _finish(maker, queue, task, TaskStatus.SUCCEEDED, output=output)
     finally:
+        heartbeat.cancel()
+        with suppress(asyncio.CancelledError):
+            await heartbeat
         clear_trace_id()

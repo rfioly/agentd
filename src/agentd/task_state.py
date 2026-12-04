@@ -26,7 +26,7 @@ async def change_status(
         task.started_at = task.finished_at = None
         task.output = task.error = None
     elif status == TaskStatus.RUNNING:
-        task.started_at = now
+        task.started_at = task.heartbeat_at = now
     else:
         task.finished_at = now
     payload: dict[str, Any] = {"status": status.value, "attempts": task.attempts}

@@ -120,3 +120,41 @@ async def test_periodic_reconcile_recovers_and_enqueues_running_task(worker_db, 
     recovered, _ = await read_task(worker_db, task.id)
     assert recovered.status == TaskStatus.PENDING
     assert submitted == [("run_agent_task", str(task.id), f"{task.id}:1")]
+
+
+async def test_heartbeat_recovers_from_database_error(worker_db, redis, monkeypatch):
+    import asyncio
+
+    from sqlalchemy.exc import OperationalError
+
+    from agentd.worker import tasks
+
+    task = await add_task(worker_db)
+    heartbeat_failures = []
+    original_own_run = tasks._own_run
+
+    async def own_run(db, current_task):
+        running = asyncio.current_task()
+        if running and running.get_name().startswith("heartbeat:") and not heartbeat_failures:
+            heartbeat_failures.append(True)
+            raise OperationalError("heartbeat", {}, OSError("simulated database disconnect"))
+        return await original_own_run(db, current_task)
+
+    class WaitingLLM:
+        async def chat(self, messages, tools=None):
+            async with asyncio.timeout(2):
+                while True:
+                    async with worker_db() as db:
+                        running = await db.get(Task, task.id)
+                        assert running is not None and running.started_at is not None
+                        if running.heartbeat_at and running.heartbeat_at > running.started_at:
+                            return LLMResponse(content="done")
+                    await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(tasks, "HEARTBEAT_INTERVAL", 0.02, raising=False)
+    monkeypatch.setattr(tasks, "_own_run", own_run)
+    await run_agent_task({"db": worker_db, "redis": redis, "llm": WaitingLLM()}, str(task.id))
+    result, _ = await read_task(worker_db, task.id)
+    assert result.status == TaskStatus.SUCCEEDED
+    assert heartbeat_failures == [True]
+    assert not any(job.get_name() == f"heartbeat:{task.id}" for job in asyncio.all_tasks())
