@@ -50,7 +50,54 @@ HTTP 429 和 `Retry-After`。每次接受的创建请求计入日额度，原任
 worker 认领时才占用并发名额。并发已满时任务保持 `pending`，并延迟重新投递。
 名额随心跳续期，正常结束、取消或心跳过期后释放。
 
+## 控制台（web/）
+
+Vue 3 + TypeScript 前端，与 API 同源部署时无需 CORS。
+
+```bash
+cd web
+npm install
+npm run dev        # http://localhost:5173，/v1 与 /readyz 代理到 8000
+npm run build      # vue-tsc --noEmit + vite build，产物在 web/dist
+```
+
+开发时 API 需监听 0.0.0.0 或与浏览器同机；Vite 的 `server.proxy` 已把
+`/v1`、`/healthz`、`/readyz` 转发到 `http://127.0.0.1:8000`。
+
+API key 存在 sessionStorage，关闭标签页即清除；不进构建产物、不写 localStorage。
+Key 用 `Authorization: Bearer` 走自定义头，不塞进 URL。
+
+### 实时事件流
+
+`GET /v1/tasks/{task_id}/stream` 是 SSE 端点，不是 WebSocket：
+
+- 浏览器 `EventSource` 断线重连会自动带 `Last-Event-ID`，服务端直接当
+  `after_seq` 用，断点续传不需要客户端状态机。
+- 每帧格式 `id: <seq>` / `event: task_event` / `data: <EventOut JSON>`，
+  `seq` 而非 UUID，因为 seq 能直接做 `WHERE seq > after_seq`。
+- 权威数据源是 PostgreSQL：Redis pub/sub 只作唤醒信号，帧内容始终从库里取。
+  否则客户端会收到两种形状的数据（Redis 消息里没有 `Event.id` 和 `created_at`）。
+- 任务到终态后补完最后一批事件再发 `event: stream_end`，客户端据此停止重连。
+- 跨租户访问返回 404 而不是 403，避免泄露任务 ID 是否存在。
+- 流内每次查询开短命 session，不复用请求作用域的连接：一条长连接会永久占住
+  连接池槽位，5 个并发流就耗尽默认池。
+
+`web/src/api/sse.ts` 是手写的 `fetch` 流解析器，因为 `EventSource` 不支持自定义
+请求头。`TextDecoder` 必须开 `{stream: true}`，否则 chunk 边界切断中文会乱码。
+
+### 本地执行器限制
+
+`LocalLLM` 是确定性桩，只认三条指令：`列出当前目录的文件`、`列出当前目录文件`、
+`list files in the current directory`（先去掉尾部标点再 casefold 比对）。
+其他输入会让任务以 `本地执行器仅支持列出当前目录的文件` 失败。接真实模型后此限制消失。
+
 ## 可观测性
+
+`/metrics` 暴露 Prometheus 指标，`docker compose --profile monitoring up -d` 起
+Prometheus + Grafana。worker 的指标在同机 `9102` 端口。九个指标见
+`src/agentd/api/metrics_route.py` 与 worker 内的注册表。
+
+`agent_llm_tokens_total` 未统计：`LocalLLM` 不返回 usage，编造数字不如不报。
 
 ### 启动与验证
 
@@ -174,5 +221,5 @@ make logs        # 看容器日志
 - [x] 阶段 4.5 · 工作区磁盘配额
 - [x] 阶段 5 · 多租户与配额
 - [x] 阶段 6 · 可观测性
-- [ ] 阶段 7 · Vue 3 + TypeScript 控制台
+- [x] 阶段 7 · Vue 3 + TypeScript 控制台 + SSE 事件流
 - [ ] 阶段 8 · 压测、文档、演示
