@@ -90,7 +90,10 @@ async def test_worker_recovers_only_stale_running_tasks(worker_db):
         worker_db, status=TaskStatus.RUNNING, started_at=now - timedelta(minutes=11)
     )
     fresh = await add_task(
-        worker_db, status=TaskStatus.RUNNING, started_at=now - timedelta(minutes=9)
+        worker_db,
+        status=TaskStatus.RUNNING,
+        started_at=now - timedelta(minutes=9),
+        heartbeat_at=now,
     )
     await recover_stale_tasks(worker_db)
     stale, events = await read_task(worker_db, stale.id)
@@ -158,3 +161,48 @@ async def test_heartbeat_recovers_from_database_error(worker_db, redis, monkeypa
     assert result.status == TaskStatus.SUCCEEDED
     assert heartbeat_failures == [True]
     assert not any(job.get_name() == f"heartbeat:{task.id}" for job in asyncio.all_tasks())
+
+
+async def test_recovery_redelivers_a_crashed_task_with_an_arq_lease(worker_db, redis):
+    from arq.constants import in_progress_key_prefix
+
+    from agentd.worker.settings import reconcile_tasks
+
+    class WorkerCrashed(BaseException):
+        pass
+
+    class CrashingLLM:
+        async def chat(self, messages, tools=None):
+            raise WorkerCrashed
+
+    task = await add_task(worker_db)
+    arq_id = f"{task.id}:1"
+    ctx = {"db": worker_db, "redis": redis}
+    with pytest.raises(WorkerCrashed):
+        await run_agent_task(ctx | {"llm": CrashingLLM(), "job_id": arq_id}, str(task.id))
+
+    async with worker_db.begin() as db:
+        running = await db.get(Task, task.id)
+        assert running is not None and running.status == TaskStatus.RUNNING
+        running.heartbeat_at = datetime.now(UTC) - timedelta(seconds=40)
+    await redis.set(in_progress_key_prefix + arq_id, "1", ex=310)
+
+    submitted = []
+
+    async def enqueue(function, task_id, *, _job_id):
+        submitted.append((function, task_id, _job_id))
+
+    redis.enqueue_job = enqueue
+    await reconcile_tasks(ctx)
+    recovered, events = await read_task(worker_db, task.id)
+    assert recovered.status == TaskStatus.PENDING
+    assert recovered.heartbeat_at is None
+    assert events[-1].payload == {"status": "pending", "attempts": 1, "reason": "worker_recovery"}
+    recovered_id = f"{arq_id}:recovery:{events[-1].seq}"
+    assert submitted == [("run_agent_task", str(task.id), recovered_id)]
+    assert await redis.exists(in_progress_key_prefix + arq_id)
+
+    await run_agent_task(ctx | {"job_id": recovered_id}, str(task.id))
+    succeeded, _ = await read_task(worker_db, task.id)
+    assert succeeded.status == TaskStatus.SUCCEEDED
+    assert succeeded.attempts == 1

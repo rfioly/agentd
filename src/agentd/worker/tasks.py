@@ -10,7 +10,8 @@ from uuid import UUID
 
 import structlog
 from arq.connections import ArqRedis
-from sqlalchemy import select
+from arq.jobs import Job, JobStatus
+from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -18,7 +19,7 @@ from ..agent.llm import LLM
 from ..agent.loop import run_agent
 from ..core.logging import get_logger
 from ..core.trace import clear_trace_id, set_trace_id
-from ..models import Task, TaskStatus
+from ..models import Event, Task, TaskStatus
 from ..queue import JOB_TIMEOUT, cancel_key, enqueue_task, job_id
 from ..task_state import append_event, change_status
 from ..tools.base import ToolContext
@@ -27,6 +28,8 @@ from .local_llm import LocalLLM
 
 log = get_logger(__name__)
 HEARTBEAT_INTERVAL = 10
+STALE_AFTER = timedelta(seconds=30)
+RECOVERY_DELIVERY = ":recovery:"
 
 
 class Cancelled(Exception):
@@ -34,11 +37,14 @@ class Cancelled(Exception):
 
 
 async def recover_stale_tasks(maker: async_sessionmaker[AsyncSession]) -> None:
-    cutoff = datetime.now(UTC) - timedelta(minutes=10)
+    cutoff = datetime.now(UTC) - STALE_AFTER
     async with maker.begin() as db:
         tasks = await db.scalars(
             select(Task)
-            .where(Task.status == TaskStatus.RUNNING, Task.started_at < cutoff)
+            .where(
+                Task.status == TaskStatus.RUNNING,
+                func.coalesce(Task.heartbeat_at, Task.started_at) < cutoff,
+            )
             .with_for_update(skip_locked=True)
         )
         for task in tasks:
@@ -49,12 +55,32 @@ async def enqueue_pending_tasks(ctx: dict[str, Any]) -> None:
     """Reconcile durable pending rows with the queue after an interrupted submit."""
     maker: async_sessionmaker[AsyncSession] = ctx["db"]
     queue: ArqRedis = ctx["redis"]
+    last_seq = (
+        select(func.max(Event.seq))
+        .where(Event.task_id == Task.id)
+        .correlate(Task)
+        .scalar_subquery()
+    )
     async with maker() as db:
         pending = await db.execute(
-            select(Task.id, Task.attempts).where(Task.status == TaskStatus.PENDING)
+            select(Task.id, Task.attempts, Event.seq, Event.payload)
+            .outerjoin(Event, (Event.task_id == Task.id) & (Event.seq == last_seq))
+            .where(Task.status == TaskStatus.PENDING)
         )
-    for task_id, attempts in pending:
-        await enqueue_task(queue, task_id, attempts)
+    for task_id, attempts, seq, payload in pending:
+        canonical_id = job_id(task_id, attempts)
+        if (
+            seq is not None
+            and payload is not None
+            and payload.get("reason") == "worker_recovery"
+            and await Job(canonical_id, queue).status() == JobStatus.in_progress
+        ):
+            # A hard-killed worker's ARQ lease can outlive the DB heartbeat by minutes.
+            await queue.enqueue_job(
+                "run_agent_task", str(task_id), _job_id=f"{canonical_id}{RECOVERY_DELIVERY}{seq}"
+            )
+        else:
+            await enqueue_task(queue, task_id, attempts)
 
 
 async def _own_run(db: AsyncSession, task: Task) -> Task | None:
@@ -125,7 +151,9 @@ async def _finish(
 async def run_agent_task(ctx: dict[str, Any], task_id: str) -> None:
     maker: async_sessionmaker[AsyncSession] = ctx["db"]
     queue: ArqRedis = ctx["redis"]
-    task = await _claim(maker, queue, UUID(task_id), ctx.get("job_id"))
+    delivery_id: str | None = ctx.get("job_id")
+    attempt_id = delivery_id.split(RECOVERY_DELIVERY, 1)[0] if delivery_id is not None else None
+    task = await _claim(maker, queue, UUID(task_id), attempt_id)
     if task is None:
         return
     llm: LLM = ctx.get("llm") or LocalLLM()

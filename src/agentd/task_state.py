@@ -23,7 +23,7 @@ async def change_status(
     now = datetime.now(UTC)
     task.status = status
     if status == TaskStatus.PENDING:
-        task.started_at = task.finished_at = None
+        task.started_at = task.finished_at = task.heartbeat_at = None
         task.output = task.error = None
     elif status == TaskStatus.RUNNING:
         task.started_at = task.heartbeat_at = now
