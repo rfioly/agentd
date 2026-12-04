@@ -348,11 +348,15 @@ async def test_worker_heartbeat_renews_the_slot(worker_db, redis, monkeypatch):
     monkeypatch.setattr("agentd.worker.tasks.HEARTBEAT_INTERVAL", 0.02)
     heartbeat = asyncio.create_task(_heartbeat(worker_db, claimed))
     try:
-        async with asyncio.timeout(2):
-            for _ in range(100):
+        # 这里不能高频轮询：worker_db 是内存 SQLite + StaticPool，全测试共用一条
+        # DBAPI 连接。读会话 close() 时的 rollback 会把心跳事务里刚写入的
+        # heartbeat_at 一起回滚掉，于是循环永远看不到变化。改成「先让出一段时间
+        # 不持有会话，再短读一次」，两次读之间给心跳留出完整提交窗口。
+        async with asyncio.timeout(5):
+            for _ in range(10):
+                await asyncio.sleep(0.1)
                 if (await read_beat()) != acquired:
                     break
-                await asyncio.sleep(0.01)
             else:
                 pytest.fail("slot heartbeat did not advance")
     finally:
