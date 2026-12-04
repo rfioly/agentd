@@ -1,5 +1,6 @@
 """ARQ worker settings and resource lifecycle."""
 
+import asyncio
 import json
 from typing import Any, ClassVar
 
@@ -8,10 +9,14 @@ from arq.connections import ArqRedis, RedisSettings
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..config import get_settings
-from ..core.logging import configure_logging
+from ..core.logging import configure_logging, get_logger
 from ..db import dispose_all, get_sessionmaker, init_engine
 from ..queue import JOB_TIMEOUT, publish_event, serialize_job
+from ..sandbox.docker_sandbox import SandboxUnavailable
+from ..tools.sandboxed import create_worker_sandbox
 from .tasks import enqueue_pending_tasks, recover_stale_tasks, run_agent_task
+
+log = get_logger(__name__)
 
 
 async def reconcile_tasks(ctx: dict[str, Any]) -> None:
@@ -27,6 +32,14 @@ async def startup(ctx: dict[str, Any]) -> None:
     configure_logging(settings.log_level, json_output=True)
     init_engine(settings)
     ctx["db"] = get_sessionmaker()
+    sandbox = create_worker_sandbox()
+    ctx["sandbox"] = sandbox
+    try:
+        removed = await asyncio.to_thread(sandbox.cleanup_orphans)
+    except SandboxUnavailable as exc:
+        log.warning("sandbox_cleanup_unavailable", reason=str(exc))
+    else:
+        log.info("sandbox_orphan_cleanup", removed=removed)
     await reconcile_tasks(ctx)
 
 

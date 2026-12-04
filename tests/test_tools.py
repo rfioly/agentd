@@ -92,27 +92,27 @@ async def test_shell_runs_in_workdir(ctx: ToolContext) -> None:
     result = await ShellTool().run({"cmd": "pwd"}, ctx)
     assert result.ok
     assert result.data["exit_code"] == 0
-    assert str(ctx.workdir.resolve()) in result.data["stdout"]
+    assert result.data["stdout"].strip() == "/work"
 
 
 async def test_shell_reports_nonzero_exit(ctx: ToolContext) -> None:
-    """非零退出码是**结果**不是错误：命令跑了，只是失败了。"""
-    result = await ShellTool().run({"cmd": "exit 7"}, ctx)
-    assert result.ok
+    result = await ShellTool().run({"cmd": "printf 'first\\nsecond\\n' >&2; exit 7"}, ctx)
+    assert not result.ok
     assert result.data["exit_code"] == 7
+    assert result.error == "first"
 
 
-async def test_shell_timeout_kills_process(ctx: ToolContext) -> None:
-    """超时后必须真杀进程，否则僵尸进程会一直占资源。"""
+async def test_shell_timeout_kills_process(
+    ctx: ToolContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
     tool = ShellTool()
-    tool.timeout = 0.2  # type: ignore[misc]
-    try:
-        result = await tool.run({"cmd": "sleep 30"}, ctx)
-    finally:
-        ShellTool.timeout = 60.0
+    monkeypatch.setattr(tool, "timeout", 0.2)
+    result = await tool.run({"cmd": "sleep 30"}, ctx)
 
     assert not result.ok
     assert "超时" in (result.error or "")
+    assert result.data["timed_out"] is True
+    assert result.data["exit_code"] == 137
 
 
 async def test_python_exec(ctx: ToolContext) -> None:
@@ -123,30 +123,26 @@ async def test_python_exec(ctx: ToolContext) -> None:
 
 async def test_python_exec_isolation_mode(ctx: ToolContext) -> None:
     """-I 隔离模式下，PYTHONPATH 之类的环境变量不该影响子进程。"""
-    result = await PythonExecTool().run(
-        {"code": "import sys; print(sys.flags.isolated)"}, ctx
-    )
+    result = await PythonExecTool().run({"code": "import sys; print(sys.flags.isolated)"}, ctx)
     assert result.ok
     assert result.data["stdout"].strip() == "1"
 
 
 async def test_python_exec_error_captured(ctx: ToolContext) -> None:
     result = await PythonExecTool().run({"code": "raise ValueError('boom')"}, ctx)
-    assert result.ok
+    assert not result.ok
     assert result.data["exit_code"] != 0
     assert "ValueError" in result.data["stderr"]
 
 
-async def test_python_exec_timeout(ctx: ToolContext) -> None:
+async def test_python_exec_timeout(ctx: ToolContext, monkeypatch: pytest.MonkeyPatch) -> None:
     tool = PythonExecTool()
-    tool.timeout = 0.2  # type: ignore[misc]
-    try:
-        result = await tool.run({"code": "import time; time.sleep(30)"}, ctx)
-    finally:
-        PythonExecTool.timeout = 30.0
+    monkeypatch.setattr(tool, "timeout", 0.2)
+    result = await tool.run({"code": "import time; time.sleep(30)"}, ctx)
 
     assert not result.ok
     assert "超时" in (result.error or "")
+    assert result.data["timed_out"] is True
 
 
 async def test_concurrent_tools_do_not_interfere(ctx: ToolContext) -> None:
@@ -158,3 +154,11 @@ async def test_concurrent_tools_do_not_interfere(ctx: ToolContext) -> None:
     )
     assert results[0].data["stdout"].strip() == "shell"
     assert results[1].data["stdout"].strip() == "py"
+
+
+async def test_shell_nested_cwd_keeps_root_mount(ctx: ToolContext) -> None:
+    (ctx.workdir / "sub").mkdir()
+    (ctx.workdir / "note").write_text("shared", encoding="utf-8")
+    result = await ShellTool().run({"cwd": "sub", "cmd": "pwd; cat ../note"}, ctx)
+    assert result.ok
+    assert result.data["stdout"].splitlines() == ["/work/sub", "shared"]

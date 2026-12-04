@@ -17,6 +17,15 @@ curl -s localhost:8000/healthz   # {"status":"ok"}
 curl -s localhost:8000/readyz    # 依赖全通时 200，任一挂掉 503
 ```
 
+## Docker 沙箱
+
+`shell` 和 `python_exec` 每次调用启动一个容器。首次使用时运行 `make sandbox-image`，
+再启动 worker `./.venv/bin/arq agentd.worker.settings.WorkerSettings`。沙箱禁止联网，
+根文件系统只读，任务目录挂载为 `/work`。worker 使用宿主的数字 UID/GID 读写这个目录。
+
+`disk_mb` 约束容器的 `/tmp` tmpfs。`/work` 是宿主 bind mount，其容量由宿主文件系统
+管理。沙箱 stdout 和 stderr 各保留最多 64 KiB。
+
 ## 命令
 
 ```bash
@@ -43,10 +52,10 @@ make logs        # 看容器日志
 ## 阶段
 
 - [x] 阶段 0 · 骨架与本地环境
-- [ ] 阶段 1 · Agent 循环 + 工具注册表
-- [ ] 阶段 2 · 服务化：API + 队列 + Worker
-- [ ] 阶段 3 · 持久化与断点恢复
-- [ ] 阶段 4 · Docker 沙箱执行
+- [x] 阶段 1 · Agent 循环 + 工具注册表
+- [x] 阶段 2 · 服务化：API + 队列 + Worker
+- [x] 阶段 3 · 持久化与断点恢复
+- [x] 阶段 4 · Docker 沙箱执行
 - [ ] 阶段 5 · 多租户与配额
 - [ ] 阶段 6 · 可观测性
 - [ ] 阶段 7 · Vue 3 + TypeScript 控制台

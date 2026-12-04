@@ -22,6 +22,7 @@ from ..core.logging import get_logger
 from ..core.trace import clear_trace_id, set_trace_id
 from ..models import Event, Task, TaskStatus
 from ..queue import JOB_TIMEOUT, enqueue_task, is_cancel_requested, job_id, publish_event
+from ..sandbox.docker_sandbox import DockerSandbox
 from ..task_state import append_event, change_status
 from ..tools.base import ToolContext
 from ..tools.builtin import build_default_registry
@@ -165,6 +166,7 @@ async def run_agent_task(ctx: dict[str, Any], task_id: str) -> None:
     if task is None:
         return
     llm: LLM = ctx.get("llm") or LocalLLM()
+    sandbox: DockerSandbox | None = ctx.get("sandbox")
     pending_calls: dict[str, PendingToolCall] = {}
 
     async def emit(event_type: str, payload: dict[str, Any]) -> None:
@@ -201,7 +203,7 @@ async def run_agent_task(ctx: dict[str, Any], task_id: str) -> None:
                 # Leave time to persist timeout state before ARQ's hard deadline.
                 async with asyncio.timeout(JOB_TIMEOUT - 1):
                     with TemporaryDirectory(prefix="agentd-") as tmp:
-                        tools = build_default_registry()
+                        tools = build_default_registry(sandbox)
                         tool_ctx = ToolContext(task_id, task.trace_id, Path(tmp))
                         output = await run_agent(task.input, tools, llm, tool_ctx, emit=emit)
             except Cancelled:

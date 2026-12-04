@@ -1,4 +1,4 @@
-.PHONY: help dev test lint fmt typecheck migrate up down logs clean
+.PHONY: help dev test lint fmt typecheck migrate up down logs clean sandbox-image
 
 help:
 	@echo "dev        启动 uvicorn（--reload）"
@@ -10,6 +10,7 @@ help:
 	@echo "up         docker compose up -d"
 	@echo "down       docker compose down"
 	@echo "logs       docker compose logs -f"
+	@echo "sandbox-image  构建 Docker 沙箱镜像"
 	@echo "clean      删除 __pycache__ / .pytest_cache / .mypy_cache / .ruff_cache"
 
 dev:
@@ -43,3 +44,6 @@ logs:
 clean:
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +
 	rm -rf .pytest_cache .mypy_cache .ruff_cache
+
+sandbox-image:
+	docker build -t agentd-sandbox:latest -f Dockerfile.sandbox .

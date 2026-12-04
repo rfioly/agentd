@@ -152,7 +152,9 @@ async def _execute_call(
         return await error_message("bad_args", f"错误：参数不合法（{validation_error}）")
 
     try:
-        async with asyncio.timeout(tool.timeout):
+        # Docker tools enforce the execution deadline and return cleanup metadata.
+        execution_limit = None if getattr(tool, "manages_timeout", False) else tool.timeout
+        async with asyncio.timeout(execution_limit):
             result = await tool.run(call.arguments, ctx)
     except TimeoutError:
         return await error_message("timeout", f"错误：工具 {call.name} 超时（{tool.timeout}s）")

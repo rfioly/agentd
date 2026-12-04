@@ -29,7 +29,10 @@ async def append_tool_call(
 ) -> None:
     latest = await db.scalar(select(func.max(ToolCall.seq)).where(ToolCall.task_id == task.id))
     reason: object = payload.get("reason")
-    if reason in ("timeout", "unknown_tool", "bad_args"):
+    result: object = payload.get("result")
+    if isinstance(result, dict) and result.get("timed_out") is True and payload.get("ok") is False:
+        status = "timeout"
+    elif reason in ("timeout", "unknown_tool", "bad_args"):
         status = str(reason)
     else:
         status = "ok" if payload.get("ok") else "error"
@@ -39,7 +42,7 @@ async def append_tool_call(
             seq=(latest or 0) + 1,
             tool_name=call.name,
             args=call.args,
-            result=payload.get("result"),
+            result=result,
             status=status,
             error=cast(str | None, payload.get("error")),
             duration_ms=ceil((finished_ns - call.started_ns) / 1_000_000),
