@@ -50,6 +50,14 @@ class Settings(BaseSettings):
     worker_metrics_host: str = Field(default="127.0.0.1", min_length=1)
     slow_query_ms: int = Field(default=100, ge=1)
 
+    # --- 前端（阶段 7）---
+    cors_origins: tuple[str, ...] = Field(
+        default=("http://localhost:5173", "http://127.0.0.1:5173"),
+        description="Vite dev server 的默认来源。生产部署时换成实际域名。",
+    )
+    stream_keepalive_s: float = Field(default=15.0, gt=0)
+    stream_budget_s: float = Field(default=900.0, gt=0)
+
     # --- 超时（秒）---
     readyz_timeout: float = Field(default=2.0, description="/readyz 探测 DB/Redis 的超时")
 

@@ -13,10 +13,11 @@ from time import perf_counter
 
 import structlog
 from fastapi import FastAPI, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import RequestResponseEndpoint
 
-from .api import metrics_route, ops, tasks
+from .api import metrics_route, ops, stream, tasks
 from .config import Settings, get_settings
 from .core.logging import configure_logging, get_logger
 from .core.metrics import http_request_duration, http_requests_total, slow_queries_api
@@ -75,6 +76,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = cfg
 
     @app.middleware("http")
+    async def metrics_middleware(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        started = perf_counter()
+        response = await call_next(request)
+        route = getattr(request.scope.get("route"), "path", "unmatched")
+        method = request.method if request.method in _HTTP_METHODS else "OTHER"
+        elapsed = perf_counter() - started
+        http_requests_total.labels(
+            method=method, route=route, status=str(response.status_code)
+        ).inc()
+        http_request_duration.labels(method=method, route=route).observe(elapsed)
+        return response
+
+    @app.middleware("http")
     async def trace_middleware(request: Request, call_next: RequestResponseEndpoint) -> Response:
         """给每个请求绑定 trace_id，回写进响应头。"""
         incoming = request.headers.get("X-Trace-Id")
@@ -101,22 +115,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers["X-Trace-Id"] = trace_id
         return response
 
-    @app.middleware("http")
-    async def metrics_middleware(request: Request, call_next: RequestResponseEndpoint) -> Response:
-        started = perf_counter()
-        response = await call_next(request)
-        route = getattr(request.scope.get("route"), "path", "unmatched")
-        method = request.method if request.method in _HTTP_METHODS else "OTHER"
-        elapsed = perf_counter() - started
-        http_requests_total.labels(
-            method=method, route=route, status=str(response.status_code)
-        ).inc()
-        http_request_duration.labels(method=method, route=route).observe(elapsed)
-        return response
-
     app.include_router(ops.router)
     app.include_router(metrics_route.router)
     app.include_router(tasks.router)
+    app.include_router(stream.router)
+
+    # CORS 必须在所有 @app.middleware 之后 add_middleware：Starlette 把它插在
+    # 栈顶（最后注册的最先执行），这样预检请求不会进 trace/metrics 中间件。
+    # 如果先 add_middleware，OPTIONS 预检会在 trace_middleware 里被 call_next
+    # 一路传到底，路由不存在就返回 405，浏览器直接判定 CORS 失败。
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(cfg.cors_origins),
+        allow_credentials=False,
+        # Authorization 必须显式列出：CORS 默认不把自定义鉴权头当简单头，
+        # 不写的话浏览器预检直接拒，前端看到的是「CORS 失败」而不是 401，
+        # 排查方向会被带偏到反代上。
+        allow_headers=["Authorization", "Content-Type", "X-Trace-Id", "Last-Event-ID"],
+        allow_methods=["GET", "POST", "OPTIONS"],
+        expose_headers=["X-Trace-Id"],
+        max_age=600,
+    )
     return app
 
 
