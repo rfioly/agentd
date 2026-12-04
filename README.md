@@ -188,6 +188,15 @@ journalctl -u agentd-worker --no-pager | grep -F -- "$TRACE"
 仍可按标签关联。当 worker 直接在终端启动时，对其标准输出日志执行相同的过滤。
 按查到的任务 ID 请求任务详情或事件列表，可以继续查看持久化的工具记录。
 
+## 文档
+
+| 文件 | 内容 |
+|---|---|
+| [ARCHITECTURE.md](ARCHITECTURE.md) | 组件图、一次提交的生命周期、三条恢复路径、四层资源限制、选型理由 |
+| [docs/ADR.md](docs/ADR.md) | 八个决策记录，每条都写了代价 |
+| [docs/LOADTEST.md](docs/LOADTEST.md) | 压测报告与原始数字，含「这个报告不能声称什么」 |
+| [docs/results/](docs/results/) | 压测原始 JSON 输出 |
+
 ## 命令
 
 ```bash
@@ -222,4 +231,4 @@ make logs        # 看容器日志
 - [x] 阶段 5 · 多租户与配额
 - [x] 阶段 6 · 可观测性
 - [x] 阶段 7 · Vue 3 + TypeScript 控制台 + SSE 事件流
-- [ ] 阶段 8 · 压测、文档、演示
+- [x] 阶段 8 · 压测、文档、演示

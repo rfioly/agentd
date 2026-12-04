@@ -1,0 +1,28 @@
+{
+  "mode": "submit",
+  "count": 500,
+  "concurrency": 50,
+  "wall_s": 6.88,
+  "throughput_per_s": 72.6,
+  "ok": 500,
+  "rejected_429": 0,
+  "failed": 0,
+  "statuses": {
+    "202": 500
+  },
+  "submit_latency_ms": {
+    "min": 26.32,
+    "p50": 638.36,
+    "p95": 1027.42,
+    "p99": 1209.09,
+    "max": 1703.81,
+    "mean": 656.91
+  },
+  "task_ids": [
+    "441a3ef3-a739-4098-8acf-b854086909d6",
+    "db89e931-0ea6-4958-87f7-ebf49177caf3",
+    "43c78203-fad4-4a87-b5a6-1c74efdbcafa",
+    "1fb2915f-6f43-483d-9fcb-aa87562ae4a8",
+    "84aa400a-2148-4e03-b2f9-09a6c4ee1e00"
+  ]
+}

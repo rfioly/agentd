@@ -1,0 +1,31 @@
+{
+  "mode": "e2e",
+  "count": 200,
+  "concurrency": 20,
+  "accepted": 200,
+  "rejected_429": 0,
+  "submit_wall_s": 2.73,
+  "total_wall_s": 23.89,
+  "completed": 200,
+  "unfinished": 0,
+  "throughput_per_s": 8.37,
+  "status_counts": {
+    "succeeded": 200
+  },
+  "submit_latency_ms": {
+    "min": 115.9,
+    "p50": 224.98,
+    "p95": 428.05,
+    "p99": 526.14,
+    "max": 533.76,
+    "mean": 263.55
+  },
+  "task_latency_ms": {
+    "min": 3996.59,
+    "p50": 13731.49,
+    "p95": 20937.39,
+    "p99": 21185.93,
+    "max": 21215.14,
+    "mean": 12962.71
+  }
+}

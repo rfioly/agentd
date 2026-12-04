@@ -99,6 +99,7 @@ class WorkerSettings:
     job_serializer = staticmethod(serialize_job)
     job_deserializer = staticmethod(json.loads)
     job_timeout = JOB_TIMEOUT
+    max_jobs = get_settings().worker_max_jobs
     keep_result = 0
     on_startup = startup
     on_shutdown = shutdown

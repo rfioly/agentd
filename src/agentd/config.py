@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     metrics_budget: float = Field(default=1.0, gt=0)
     worker_metrics_port: int = Field(default=9102, ge=0, le=65535)
     worker_metrics_host: str = Field(default="127.0.0.1", min_length=1)
+    worker_max_jobs: int = Field(default=10, ge=1)
     slow_query_ms: int = Field(default=100, ge=1)
 
     # --- 前端（阶段 7）---
