@@ -15,9 +15,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..core.logging import get_logger
 from ..core.trace import new_trace_id
 from ..deps import CurrentTenant, Db, TaskQueue
-from ..models import Task, TaskStatus, ToolCall
+from ..models import Event, Task, TaskStatus, ToolCall
 from ..queue import CANCEL_TTL, cancel_key, enqueue_task
-from ..schemas import TaskAccepted, TaskCreate, TaskDetail, TaskOut, TaskPage, ToolCallOut
+from ..schemas import (
+    EventOut,
+    EventPage,
+    TaskAccepted,
+    TaskCreate,
+    TaskDetail,
+    TaskOut,
+    TaskPage,
+    ToolCallOut,
+)
 from ..task_state import change_status
 
 router = APIRouter(prefix="/v1/tasks", tags=["tasks"])
@@ -110,6 +119,32 @@ async def task_detail(task_id: UUID, tenant: CurrentTenant, db: Db) -> TaskDetai
     return TaskDetail(
         **TaskOut.model_validate(task).model_dump(),
         tool_calls=[ToolCallOut.model_validate(call) for call in calls],
+    )
+
+
+@router.get("/{task_id}/events")
+async def list_task_events(
+    task_id: UUID,
+    tenant: CurrentTenant,
+    db: Db,
+    after_seq: Annotated[int, Query(ge=0)] = 0,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 200,
+) -> EventPage:
+    task = await _get_task(db, tenant.id, task_id)
+    # PostgreSQL stores Event.seq as a signed 32-bit integer.
+    lower_bound = min(after_seq, 2**31 - 1)
+    query = (
+        select(Event)
+        .where(Event.task_id == task.id, Event.seq > lower_bound)
+        .order_by(Event.seq.asc())
+        .limit(limit + 1)
+    )
+    rows = (await db.scalars(query)).all()
+    page = rows[:limit]
+    return EventPage(
+        items=[EventOut.model_validate(row) for row in page],
+        next_after_seq=page[-1].seq if page else after_seq,
+        has_more=len(rows) > limit,
     )
 
 

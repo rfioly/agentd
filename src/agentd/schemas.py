@@ -74,3 +74,9 @@ class EventOut(BaseModel):
     type: str
     payload: dict[str, Any]
     created_at: datetime
+
+
+class EventPage(BaseModel):
+    items: list[EventOut]
+    next_after_seq: int
+    has_more: bool
