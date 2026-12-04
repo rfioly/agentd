@@ -12,11 +12,12 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from .api import ops
+from .api import ops, tasks
 from .config import Settings, get_settings
 from .core.logging import configure_logging, get_logger
 from .core.trace import clear_trace_id, ensure_trace_id, set_trace_id
 from .db import dispose_all, init_engine, init_redis
+from .queue import create_task_queue
 
 log = get_logger(__name__)
 
@@ -34,6 +35,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     init_engine(settings)
     init_redis(settings)
+    queue = create_task_queue(settings)
+    app.state.task_queue = queue
 
     if settings.is_dev_salt:
         log.warning("api_key_salt_is_default", hint="线上必须覆盖 API_KEY_SALT")
@@ -42,7 +45,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        await dispose_all()
+        try:
+            await queue.aclose(close_connection_pool=True)
+        finally:
+            await dispose_all()
         log.info("app_stopped")
 
 
@@ -88,6 +94,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return response
 
     app.include_router(ops.router)
+    app.include_router(tasks.router)
     return app
 
 
