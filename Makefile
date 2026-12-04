@@ -24,7 +24,7 @@ test:
 	.venv/bin/pytest -q
 
 lint:
-	.venv/bin/ruff check src tests
+	.venv/bin/ruff check src tests scripts migrations
 
 fmt:
 	.venv/bin/ruff format src tests
@@ -51,9 +51,9 @@ format-check:
 # 提交前的单一入口。缺一条就会有人只跑 pytest 就推上去。
 check: lint format-check typecheck test
 
-ci: check
-	.venv/bin/alembic upgrade head
+ci: migrate
 	.venv/bin/alembic check
+	$(MAKE) check
 
 web-install:
 	cd web && npm ci

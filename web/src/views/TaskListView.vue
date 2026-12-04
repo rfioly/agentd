@@ -42,8 +42,10 @@ async function submit(): Promise<void> {
   if (text === '' || submitting.value) return
   submitting.value = true
   submitError.value = null
+  const keyVersion = store.keyVersion
   try {
     const id = await store.submit(text)
+    if (id === null || keyVersion !== store.keyVersion) return
     draft.value = ''
     await router.push({ name: 'task-detail', params: { id } })
   } catch (error) {

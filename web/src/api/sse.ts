@@ -27,6 +27,7 @@ export interface StreamHandlers {
 }
 
 export interface StreamOptions {
+  afterSeq?: number
   /** 最多重连几次。0 表示断开即放弃。 */
   maxRetries?: number
   /** 首次重连等待，之后指数退避。 */
@@ -80,133 +81,133 @@ export function splitFrames(buffer: string): [ParsedFrame[], string] {
   return [frames, rest]
 }
 
+function delay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    function done(): void {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    signal.addEventListener('abort', done, { once: true })
+    if (signal.aborted) done()
+  })
+}
+
 class TaskEventStream {
-  private buffer = ''
-  private lastEventId: string | null = null
+  private readonly controller = new AbortController()
+  private readonly headers = authHeaders()
+  private lastSeq: number
   private retries = 0
-  private closed = false
-  private controller: AbortController | null = null
 
   constructor(
     private readonly taskId: string,
     private readonly handlers: StreamHandlers,
     private readonly options: StreamOptions,
-  ) {}
-
-  get isClosed(): boolean {
-    return this.closed
+  ) {
+    this.lastSeq = options.afterSeq ?? 0
   }
 
   close(): void {
-    this.closed = true
-    this.controller?.abort()
-    this.controller = null
+    this.controller.abort()
   }
 
   async start(): Promise<void> {
     const maxRetries = this.options.maxRetries ?? 5
     const base = this.options.retryBaseMs ?? 1000
-
-    while (!this.closed) {
-      try {
-        await this.runOnce()
-        // runOnce 正常返回 = 收到 stream_end 或服务端主动关流。
-        if (!this.closed) this.handlers.onEnd()
-        return
-      } catch (error) {
-        if (this.closed) return
-        const err = error instanceof Error ? error : new Error(String(error))
-
-        // 401/404 重试没有意义：key 错了重连一万次还是 401。
-        const fatal =
-          err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404)
-        const canRetry = !fatal && this.retries < maxRetries
-        this.handlers.onError(err, canRetry)
-        if (!canRetry) return
-
-        this.retries += 1
-        const wait = Math.min(base * 2 ** (this.retries - 1), 15000)
-        await new Promise((resolve) => setTimeout(resolve, wait))
-      }
-    }
-  }
-
-  private async runOnce(): Promise<void> {
-    const controller = new AbortController()
-    this.controller = controller
     const outer = this.options.signal
-    const onOuterAbort = (): void => controller.abort()
-    outer?.addEventListener('abort', onOuterAbort)
+    const signal = this.controller.signal
+    const onOuterAbort = (): void => this.close()
+    outer?.addEventListener('abort', onOuterAbort, { once: true })
+    if (outer?.aborted) this.close()
 
     try {
-      const headers: Record<string, string> = {
-        Accept: 'text/event-stream',
-        ...authHeaders(),
-      }
-      if (this.lastEventId !== null) {
-        headers['Last-Event-ID'] = this.lastEventId
-      }
+      while (!signal.aborted) {
+        try {
+          await this.runOnce(signal)
+        } catch (error) {
+          if (signal.aborted) return
+          const err = error instanceof Error ? error : new Error(String(error))
+          const fatal =
+            err instanceof ApiError &&
+            (err.status === 401 || err.status === 403 || err.status === 404)
+          const canRetry = !fatal && this.retries < maxRetries
+          this.handlers.onError(err, canRetry)
+          if (!canRetry) return
 
-      const response = await fetch(`/v1/tasks/${this.taskId}/stream`, {
-        headers,
-        signal: controller.signal,
-        cache: 'no-store',
-      })
-
-      if (!response.ok) {
-        throw new ApiError(response.status, `stream failed: ${response.statusText}`, null)
-      }
-      if (response.body === null) {
-        throw new Error('stream has no body')
-      }
-
-      this.handlers.onOpen?.()
-      // 连接成功即重置退避，避免「连上-断-连上」累积到 15 秒。
-      this.retries = 0
-      this.buffer = ''
-
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder('utf-8')
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        // stream: true 是关键——chunk 边界可能切断中文多字节序列。
-        this.buffer += decoder.decode(value, { stream: true })
-        const [frames, rest] = splitFrames(this.buffer)
-        this.buffer = rest
-        for (const frame of frames) {
-          if (this.consume(frame)) return
+          this.retries += 1
+          await delay(Math.min(base * 2 ** (this.retries - 1), 15000), signal)
+          continue
         }
-      }
-      this.buffer += decoder.decode()
-      const [tail] = splitFrames(this.buffer)
-      for (const frame of tail) {
-        if (this.consume(frame)) return
+        if (!signal.aborted) this.handlers.onEnd()
+        return
       }
     } finally {
       outer?.removeEventListener('abort', onOuterAbort)
-      this.controller = null
+      this.close()
     }
   }
 
-  /** 返回 true 表示流应该结束。 */
-  private consume(frame: ParsedFrame): boolean {
-    if (frame.id !== null) {
-      this.lastEventId = frame.id
+  private async runOnce(signal: AbortSignal): Promise<void> {
+    const headers: Record<string, string> = {
+      Accept: 'text/event-stream',
+      ...this.headers,
     }
-    if (frame.event === 'stream_end') {
-      this.handlers.onEnd()
-      this.closed = true
-      return true
+    if (this.lastSeq > 0) headers['Last-Event-ID'] = String(this.lastSeq)
+
+    const response = await fetch(`/v1/tasks/${this.taskId}/stream`, {
+      headers,
+      signal,
+      cache: 'no-store',
+    })
+    if (!response.ok) {
+      throw new ApiError(response.status, `stream failed: ${response.statusText}`, null)
     }
-    if (frame.event === 'task_event' && frame.data !== '') {
-      try {
-        const parsed = JSON.parse(frame.data) as TaskEvent
-        this.handlers.onEvent(parsed)
-      } catch {
-        // 单帧 JSON 坏掉不该杀掉整条流：跳过它，后面的事件还有用。
+    if (response.body === null) throw new Error('stream has no body')
+
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder('utf-8')
+    let buffer = ''
+    try {
+      if (signal.aborted) return
+      this.handlers.onOpen?.()
+      while (!signal.aborted) {
+        const { done, value } = await reader.read()
+        if (signal.aborted) return
+        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true })
+        const [frames, rest] = splitFrames(buffer)
+        buffer = rest
+        for (const frame of frames) {
+          if (signal.aborted || this.consume(frame)) return
+        }
+        if (done) throw new Error('事件流在收到结束信号前关闭')
       }
+    } finally {
+      await reader.cancel().catch(() => undefined)
+      reader.releaseLock()
     }
+  }
+
+  /** Return true only when the server explicitly closes the task stream. */
+  private consume(frame: ParsedFrame): boolean {
+    if (frame.event === 'stream_end') return true
+    if (frame.event !== 'task_event') return false
+
+    const parsed = JSON.parse(frame.data) as TaskEvent | null
+    if (
+      parsed === null ||
+      parsed.task_id !== this.taskId ||
+      !Number.isSafeInteger(parsed.seq) ||
+      parsed.seq < 1 ||
+      (frame.id !== null && frame.id !== String(parsed.seq))
+    ) {
+      throw new Error('事件流包含无效事件')
+    }
+    if (parsed.seq <= this.lastSeq) return false
+
+    this.handlers.onEvent(parsed)
+    this.lastSeq = parsed.seq
+    this.retries = 0
     return false
   }
 }

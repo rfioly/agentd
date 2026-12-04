@@ -13,6 +13,7 @@
 import type {
   CreateTaskInput,
   EventPage,
+  Task,
   TaskAccepted,
   TaskDetail,
   TaskPage,
@@ -101,38 +102,38 @@ export interface ListTasksParams {
 }
 
 export const api = {
-  createTask(input: string): Promise<TaskAccepted> {
+  createTask(input: string, signal: AbortSignal | null = null): Promise<TaskAccepted> {
     const body: CreateTaskInput = { input }
     return request<TaskAccepted>('/v1/tasks', {
       method: 'POST',
+      signal,
       body: JSON.stringify(body),
     })
   },
 
-  listTasks(params: ListTasksParams = {}): Promise<TaskPage> {
+  listTasks(params: ListTasksParams = {}, signal: AbortSignal | null = null): Promise<TaskPage> {
     const query = new URLSearchParams()
     if (params.status !== undefined) query.set('status', params.status)
     if (params.limit !== undefined) query.set('limit', String(params.limit))
     if (params.cursor !== undefined) query.set('cursor', params.cursor)
     const suffix = query.toString()
-    return request<TaskPage>(`/v1/tasks${suffix === '' ? '' : `?${suffix}`}`)
+    return request<TaskPage>(`/v1/tasks${suffix === '' ? '' : `?${suffix}`}`, { signal })
   },
 
-  getTask(id: string): Promise<TaskDetail> {
-    return request<TaskDetail>(`/v1/tasks/${id}`)
+  getTask(id: string, signal: AbortSignal | null = null): Promise<TaskDetail> {
+    return request<TaskDetail>(`/v1/tasks/${id}`, { signal })
   },
 
-  cancelTask(id: string): Promise<TaskDetail> {
-    return request<TaskDetail>(`/v1/tasks/${id}/cancel`, { method: 'POST' })
+  cancelTask(id: string, signal: AbortSignal | null = null): Promise<Task> {
+    return request<Task>(`/v1/tasks/${id}/cancel`, { method: 'POST', signal })
   },
 
-  retryTask(id: string): Promise<TaskDetail> {
-    return request<TaskDetail>(`/v1/tasks/${id}/retry`, { method: 'POST' })
+  retryTask(id: string, signal: AbortSignal | null = null): Promise<Task> {
+    return request<Task>(`/v1/tasks/${id}/retry`, { method: 'POST', signal })
   },
 
-  listEvents(id: string, afterSeq = 0, limit = 200): Promise<EventPage> {
-    return request<EventPage>(
-      `/v1/tasks/${id}/events?after_seq=${afterSeq}&limit=${limit}`,
-    )
+  listEvents(id: string, afterSeq = 0, limit = 200, signal: AbortSignal | null = null): Promise<EventPage> {
+    const query = new URLSearchParams({ after_seq: String(afterSeq), limit: String(limit) })
+    return request<EventPage>(`/v1/tasks/${id}/events?${query}`, { signal })
   },
 }

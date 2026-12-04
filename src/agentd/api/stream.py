@@ -26,8 +26,10 @@ from dataclasses import dataclass
 from typing import Annotated
 from uuid import UUID
 
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from redis.asyncio.client import PubSub
 from redis.exceptions import RedisError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -37,6 +39,7 @@ from ..core.logging import get_logger
 from ..db import get_sessionmaker
 from ..deps import CurrentTenant, Db, TaskQueue
 from ..models import Event, Task, TaskStatus
+from ..queue import REDIS_BUDGET
 from ..schemas import EventOut
 
 log = get_logger(__name__)
@@ -74,9 +77,7 @@ def get_stream_limits(request: Request) -> StreamLimits:
 def get_stream_sessionmaker() -> async_sessionmaker[AsyncSession]:
     """流内部用的 session 工厂，独立成一个依赖是为了能在测试里替换。
 
-    不能复用请求作用域的 `Db`：StreamingResponse 的生成器活得比请求处理
-    函数久得多，一条 SSE 连接就会长期占住一个连接池槽位。五个并发流
-    就能把默认池子（5+10）耗尽，之后所有请求排队等连接。
+    流开始前释放鉴权用的 Db。回放和轮询各自使用短会话，让空闲流不占连接。
     """
     return get_sessionmaker()
 
@@ -96,21 +97,6 @@ def _format(event: EventOut) -> str:
     return f"id: {event.seq}\nevent: task_event\ndata: {body}\n\n"
 
 
-def _decode(value: object) -> object:
-    """redis-py 在未开 decode_responses 时返回 bytes。
-
-    本项目 `create_task_queue()` 没有开 decode_responses（arq 需要原始字节），
-    所以这里必须同时兼容 bytes 和 str。只按 str 写会在运行期静默不匹配：
-    `b"message" != "message"`，事件永远推不出去，而且没有任何报错。
-    """
-    if isinstance(value, bytes):
-        try:
-            return value.decode()
-        except UnicodeDecodeError:
-            return None
-    return value
-
-
 async def _fetch(
     maker: async_sessionmaker[AsyncSession], task_id: UUID, after_seq: int
 ) -> list[EventOut]:
@@ -127,12 +113,17 @@ async def _fetch(
 
 
 async def _walk(
-    maker: async_sessionmaker[AsyncSession], task_id: UUID, after_seq: int
+    maker: async_sessionmaker[AsyncSession],
+    task_id: UUID,
+    after_seq: int,
+    *,
+    deadline: float | None = None,
 ) -> AsyncIterator[EventOut]:
     """按 seq 升序吐出所有 seq > after_seq 的事件，自动分页。"""
     cursor = after_seq
     while True:
-        batch = await _fetch(maker, task_id, cursor)
+        async with asyncio.timeout_at(deadline):
+            batch = await _fetch(maker, task_id, cursor)
         if not batch:
             return
         for event in batch:
@@ -156,10 +147,30 @@ async def _close(stream: object) -> None:
         try:
             result = closer()
             if asyncio.iscoroutine(result):
-                await result
+                with CancelScope(shield=True):
+                    async with asyncio.timeout(REDIS_BUDGET):
+                        await result
         except (RedisError, OSError):
             pass
         return
+
+
+async def _subscribe(queue: TaskQueue, task_id: UUID, deadline: float) -> PubSub | None:
+    pubsub: PubSub | None = None
+    try:
+        async with asyncio.timeout_at(deadline):
+            pubsub = queue.pubsub()
+            await pubsub.subscribe(f"task:{task_id}")
+    except asyncio.CancelledError:
+        if pubsub is not None:
+            await _close(pubsub)
+        raise
+    except (RedisError, OSError):
+        log.warning("sse_pubsub_unavailable", task_id=str(task_id))
+        if pubsub is not None:
+            await _close(pubsub)
+        return None
+    return pubsub
 
 
 async def _event_source(
@@ -170,84 +181,59 @@ async def _event_source(
     start_after: int,
     limits: StreamLimits,
 ) -> AsyncIterator[str]:
-    """生成 SSE 帧。
-
-    顺序：先补 DB 已有事件 → 查终态 → 建订阅 → 再补一次 → 进实时循环。
-
-    「再补一次」不能省。第一次查询之后、订阅建立之前写入的事件会永远漏掉，
-    这是 check-then-subscribe 的经典竞态，在任务刚启动那 100ms 内几乎必现。
-    """
+    """Replay committed events, using Redis only to wake up database polling."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + limits.budget_s
     last_seq = start_after
+    last_write = loop.time()
+    pubsub: PubSub | None = None
+    attempted_subscription = False
 
-    async for event in _walk(maker, task_id, last_seq):
-        last_seq = event.seq
-        yield _format(event)
-
-    # 已经结束的任务不该再建订阅：既省一个 Redis 连接，也避免「先订阅后
-    # 立刻退出」时 pubsub 关闭顺序出错。
-    if await _status(maker, task_id) in TERMINAL:
-        yield "event: stream_end\ndata: {}\n\n"
-        return
-
-    pubsub = queue.pubsub()
     try:
-        await pubsub.subscribe(f"task:{task_id}")
-
-        async for event in _walk(maker, task_id, last_seq):
-            last_seq = event.seq
-            yield _format(event)
-
-        if await _status(maker, task_id) in TERMINAL:
-            yield "event: stream_end\ndata: {}\n\n"
-            return
-
-        last_write = loop.time()
-        while True:
-            if await request.is_disconnected():
-                return
-            if loop.time() > deadline:
-                return
-
-            try:
-                # 当「可被打断的 sleep」用：有消息立刻醒，没消息等满 POLL_INTERVAL。
-                message = await pubsub.get_message(
-                    ignore_subscribe_messages=True, timeout=POLL_INTERVAL
-                )
-            except (RedisError, OSError):
-                message = None
-                log.warning("sse_pubsub_unavailable", task_id=str(task_id))
-                await asyncio.sleep(POLL_INTERVAL)
-            else:
-                if message is not None:
-                    # 只当唤醒信号：帧内容一律从 DB 取，保证形状一致。
-                    log.debug("sse_wakeup", task_id=str(task_id), kind=_decode(message.get("type")))
-
-            got_one = False
-            async for event in _walk(maker, task_id, last_seq):
+        while loop.time() < deadline and not await request.is_disconnected():
+            async for event in _walk(maker, task_id, last_seq, deadline=deadline):
                 last_seq = event.seq
-                got_one = True
+                last_write = loop.time()
                 yield _format(event)
 
-            if await _status(maker, task_id) in TERMINAL:
-                # 补完最后一批再收工。终态帧本身也是事件，直接关会漏掉它，
-                # 前端看到的最后一个状态永远停在 running。
-                async for event in _walk(maker, task_id, last_seq):
-                    last_seq = event.seq
+            async with asyncio.timeout_at(deadline):
+                status = await _status(maker, task_id)
+            if status in TERMINAL:
+                # The terminal transaction may have committed just after the preceding query.
+                async for event in _walk(maker, task_id, last_seq, deadline=deadline):
                     yield _format(event)
                 yield "event: stream_end\ndata: {}\n\n"
                 return
 
-            now = loop.time()
-            if got_one or message is not None:
-                last_write = now
-            elif now - last_write > limits.keepalive_s:
-                # 注释帧。中间代理通常 30–60 秒空闲就断连，靠它保命。
+            if not attempted_subscription:
+                attempted_subscription = True
+                pubsub = await _subscribe(queue, task_id, min(deadline, loop.time() + REDIS_BUDGET))
+                # Immediately replay anything committed while setting up the subscription.
+                continue
+
+            if loop.time() - last_write >= limits.keepalive_s:
+                last_write = loop.time()
                 yield ": keepalive\n\n"
-                last_write = now
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            wait = min(POLL_INTERVAL, remaining)
+            if pubsub is None:
+                await asyncio.sleep(wait)
+                continue
+            try:
+                async with asyncio.timeout(min(REDIS_BUDGET, remaining)):
+                    await pubsub.get_message(ignore_subscribe_messages=True, timeout=wait)
+            except (RedisError, OSError):
+                log.warning("sse_pubsub_unavailable", task_id=str(task_id))
+                await _close(pubsub)
+                pubsub = None
+    except TimeoutError:
+        # Budget expiry is EOF. A reconnect can continue from the last committed frame.
+        return
     finally:
-        await _close(pubsub)
+        if pubsub is not None:
+            await _close(pubsub)
 
 
 @router.get("/{task_id}/stream")
@@ -277,10 +263,13 @@ async def stream_task_events(
     start_after = 0
     if last_event_id:
         try:
-            start_after = max(int(last_event_id), 0)
+            start_after = min(max(int(last_event_id), 0), 2**31 - 1)
         except ValueError:
             raise HTTPException(400, "Invalid Last-Event-ID") from None
 
+    # FastAPI versions in our supported range may keep yield dependencies alive
+    # until the response finishes. This session has only done authentication reads.
+    await db.close()
     return StreamingResponse(
         _event_source(request, maker, queue, task_id, start_after, limits),
         media_type="text/event-stream",

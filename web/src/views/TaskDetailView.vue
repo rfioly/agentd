@@ -22,17 +22,12 @@ const canRetry = computed(
   () => task.value !== null && ['failed', 'cancelled', 'timeout'].includes(task.value.status),
 )
 
-onMounted(async () => {
-  await Promise.all([store.loadDetail(props.id), store.loadEvents(props.id)])
-  if (store.detail !== null && !store.detailIsTerminal) {
-    store.openStream(props.id)
-  }
+onMounted(() => {
+  void store.showDetail(props.id)
 })
 
-// 离开页面必须显式关流：SSE 连接不会因为路由切换自动断开，
-// 忘了关的话每进一次详情页就多一条常驻 HTTP 连接。
 onBeforeUnmount(() => {
-  store.closeStream()
+  store.closeDetail(props.id)
 })
 
 function guard(error: unknown): string {

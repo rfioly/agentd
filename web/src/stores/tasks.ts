@@ -1,20 +1,19 @@
-/**
- * 任务状态管理。
- *
- * 用 Pinia 不为了「全局状态」这四个字，是为了解决一个具体问题：
- * 任务详情页同时由三条路径更新数据——HTTP 拉取、SSE 推送、用户点取消/重试
- * 后的返回值。三条路径各写各的 setState 就会互相覆盖（典型症状：SSE 把
- * 状态推成 running，随后一个晚到的 HTTP 响应把它改回 pending）。
- * 收在一个 store 里、用 seq 单调性做守卫，比在组件里打补丁可靠。
- */
+/** Keep task data and network requests scoped to the current API key and detail view. */
 
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
-import { api, ApiError } from '../api/client'
+import { api, ApiError, getApiKey, setApiKey } from '../api/client'
 import { streamTaskEvents } from '../api/sse'
 import type { Task, TaskDetail, TaskEvent, TaskStatus } from '../types'
 import { isTerminal } from '../types'
+
+interface DetailScope {
+  id: string
+  controller: AbortController
+  readId: number
+  visibleReads: number
+}
 
 export const useTasksStore = defineStore('tasks', () => {
   const items = ref<Task[]>([])
@@ -28,12 +27,18 @@ export const useTasksStore = defineStore('tasks', () => {
   const detailLoading = ref(false)
   const detailError = ref<string | null>(null)
   const streaming = ref(false)
-  // streamDone 用来区分「任务跑完、流正常关闭」与「从未连上 / 出错断开」。
-  // 只用 streaming 一个布尔量时，正常结束会被渲染成故障「未连接」。
   const streamDone = ref(false)
   const streamError = ref<string | null>(null)
   const lastSeq = ref(0)
 
+  let activeKey = getApiKey()
+  const hasApiKey = ref(activeKey !== '')
+  const keyVersion = ref(0)
+
+  let session = new AbortController()
+  let listReadId = 0
+  let selectedDetail: DetailScope | null = null
+  let streamVersion = 0
   let stopStream: (() => void) | null = null
 
   const hasMore = computed(() => nextCursor.value !== null)
@@ -52,49 +57,50 @@ export const useTasksStore = defineStore('tasks', () => {
 
   function mergeTask(task: Task): void {
     const index = items.value.findIndex((row) => row.id === task.id)
-    if (index === -1) {
-      items.value = [task, ...items.value]
+    if (statusFilter.value !== null && statusFilter.value !== task.status) {
+      if (index !== -1) items.value = items.value.filter((row) => row.id !== task.id)
       return
     }
-    // 用副本替换而不是原地改字段：Vue 的响应式能追踪数组下标赋值，
-    // 但原地改嵌套对象时，某些 watch 的 flush 时序会让人误以为没更新。
-    items.value = items.value.map((row, i) => (i === index ? task : row))
+    items.value =
+      index === -1
+        ? [task, ...items.value]
+        : items.value.map((row, i) => (i === index ? task : row))
   }
 
-  async function loadFirstPage(): Promise<void> {
+  async function loadPage(cursor?: string): Promise<void> {
+    const signal = session.signal
+    const readId = ++listReadId
+    const current = (): boolean => !signal.aborted && readId === listReadId
     listLoading.value = true
     listError.value = null
     try {
       const page = await api.listTasks({
         ...(statusFilter.value === null ? {} : { status: statusFilter.value }),
+        ...(cursor === undefined ? {} : { cursor }),
         limit: 20,
-      })
-      items.value = page.items
+      }, signal)
+      if (!current()) return
+      if (cursor === undefined) {
+        items.value = page.items
+      } else {
+        const seen = new Set(items.value.map((row) => row.id))
+        items.value = [...items.value, ...page.items.filter((row) => !seen.has(row.id))]
+      }
       nextCursor.value = page.next_cursor
     } catch (error) {
-      listError.value = errorText(error)
+      if (current()) listError.value = errorText(error)
     } finally {
-      listLoading.value = false
+      if (current()) listLoading.value = false
     }
   }
 
+  async function loadFirstPage(): Promise<void> {
+    await loadPage()
+  }
+
   async function loadMore(): Promise<void> {
-    if (nextCursor.value === null || listLoading.value) return
-    listLoading.value = true
-    try {
-      const page = await api.listTasks({
-        ...(statusFilter.value === null ? {} : { status: statusFilter.value }),
-        limit: 20,
-        cursor: nextCursor.value,
-      })
-      // 去重：翻页期间新任务插到队首会让 cursor 分页出现重叠项。
-      const seen = new Set(items.value.map((row) => row.id))
-      items.value = [...items.value, ...page.items.filter((row) => !seen.has(row.id))]
-      nextCursor.value = page.next_cursor
-    } catch (error) {
-      listError.value = errorText(error)
-    } finally {
-      listLoading.value = false
+    if (nextCursor.value !== null && !listLoading.value) {
+      await loadPage(nextCursor.value)
     }
   }
 
@@ -104,126 +110,207 @@ export const useTasksStore = defineStore('tasks', () => {
     await loadFirstPage()
   }
 
-  async function submit(input: string): Promise<string> {
-    const accepted = await api.createTask(input)
-    await loadFirstPage()
-    return accepted.id
+  async function submit(input: string): Promise<string | null> {
+    const signal = session.signal
+    try {
+      const accepted = await api.createTask(input, signal)
+      if (signal.aborted) return null
+      await loadFirstPage()
+      return signal.aborted ? null : accepted.id
+    } catch (error) {
+      if (!signal.aborted) throw error
+      return null
+    }
   }
 
-  async function loadDetail(id: string): Promise<void> {
-    detailLoading.value = true
-    detailError.value = null
+  function scopeFor(id: string): DetailScope | null {
+    return selectedDetail?.id === id ? selectedDetail : null
+  }
+
+  async function loadDetail(id: string, quiet = false): Promise<void> {
+    const scope = scopeFor(id)
+    if (scope === null) return
+    const signal = scope.controller.signal
+    const readId = ++scope.readId
+    if (!quiet) {
+      scope.visibleReads += 1
+      detailLoading.value = true
+      detailError.value = null
+    }
     try {
-      const fresh = await api.getTask(id)
-      detail.value = fresh
-      mergeTask(fresh)
+      const fresh = await api.getTask(id, signal)
+      if (!signal.aborted && scope.readId === readId) {
+        detail.value = fresh
+        mergeTask(fresh)
+      }
     } catch (error) {
-      detailError.value = errorText(error)
+      if (!quiet && !signal.aborted && scope.readId === readId) {
+        detailError.value = errorText(error)
+      }
     } finally {
-      detailLoading.value = false
+      if (!quiet && !signal.aborted) {
+        scope.visibleReads -= 1
+        detailLoading.value = scope.visibleReads > 0
+      }
     }
   }
 
   async function loadEvents(id: string): Promise<void> {
+    const scope = scopeFor(id)
+    if (scope === null) return
+    const signal = scope.controller.signal
+    let cursor = lastSeq.value
     try {
-      const page = await api.listEvents(id, 0, 1000)
-      events.value = page.items
-      lastSeq.value = page.items.at(-1)?.seq ?? 0
-    } catch (error) {
-      detailError.value = errorText(error)
-    }
-  }
-
-  function applyEvent(event: TaskEvent): void {
-    // seq 单调守卫。重连补发与实时推送可能重叠，没有这道闸门会出现
-    // 同一条事件渲染两遍，接着用户看到「同一个工具调用了两次」。
-    if (event.seq <= lastSeq.value) return
-    lastSeq.value = event.seq
-    events.value = [...events.value, event]
-
-    // status_changed 事件里带 status 时顺手更新头部状态，
-    // 省掉一次 HTTP 轮询；最终一致性仍由 task_detail 兜底。
-    // 名字是 status_changed（带 ed），来自 agentd/task_state.py:42，
-    // 写成 status_change 会让实时状态更新静默失效。
-    const status = event.payload['status']
-    if (event.type === 'status_changed' && typeof status === 'string') {
-      void refreshStatusQuietly(event.task_id)
-    }
-  }
-
-  async function refreshStatusQuietly(id: string): Promise<void> {
-    try {
-      const fresh = await api.getTask(id)
-      if (detail.value?.id === id) {
-        detail.value = fresh
+      while (!signal.aborted) {
+        const page = await api.listEvents(id, cursor, 1000, signal)
+        if (signal.aborted) return
+        for (const event of page.items) appendEvent(id, event)
+        if (!page.has_more) return
+        if (page.next_after_seq <= cursor) throw new Error('事件分页游标未前进')
+        cursor = page.next_after_seq
       }
-      mergeTask(fresh)
-    } catch {
-      // 静默：这是优化路径，失败了靠下一次 SSE 或用户手动刷新。
+    } catch (error) {
+      if (!signal.aborted) detailError.value = errorText(error)
     }
+  }
+
+  function appendEvent(id: string, event: TaskEvent): boolean {
+    if (event.task_id !== id || event.seq <= lastSeq.value) return false
+    lastSeq.value = event.seq
+    events.value.push(event)
+    return true
   }
 
   function openStream(id: string): void {
+    const scope = scopeFor(id)
+    if (scope === null) return
     closeStream()
+    const version = streamVersion
+    const current = (): boolean =>
+      !scope.controller.signal.aborted && version === streamVersion
     streaming.value = true
-    streamDone.value = false
     streamError.value = null
 
     stopStream = streamTaskEvents(id, {
       onEvent: (event) => {
-        applyEvent(event)
+        if (!current() || !appendEvent(id, event)) return
+        if (event.type === 'status_changed') void loadDetail(id, true)
       },
       onEnd: () => {
+        if (!current()) return
         streaming.value = false
         streamDone.value = true
         void loadDetail(id)
       },
       onError: (error, willRetry) => {
+        if (!current()) return
         streamError.value = willRetry
           ? `连接中断，正在重试：${error.message}`
           : `连接中断：${error.message}`
         if (!willRetry) streaming.value = false
       },
       onOpen: () => {
-        streamError.value = null
+        if (current()) streamError.value = null
       },
-    })
+    }, { afterSeq: lastSeq.value, signal: scope.controller.signal })
   }
 
   function closeStream(): void {
+    streamVersion += 1
     stopStream?.()
     stopStream = null
     streaming.value = false
     streamDone.value = false
   }
 
-  async function cancel(id: string): Promise<void> {
-    const updated = await api.cancelTask(id)
-    detail.value = updated
-    mergeTask(updated)
-  }
-
-  async function retry(id: string): Promise<void> {
-    const updated = await api.retryTask(id)
-    detail.value = updated
-    mergeTask(updated)
-    // 重试会重置 attempts 并重新排队，事件序列也从新的 seq 开始，
-    // 所以要把本地游标清掉，否则新事件全被单调守卫挡掉。
-    events.value = []
-    lastSeq.value = 0
-    openStream(id)
-  }
-
-  function reset(): void {
+  function closeDetail(id?: string): void {
+    if (id !== undefined && selectedDetail?.id !== id) return
     closeStream()
-    items.value = []
-    nextCursor.value = null
+    selectedDetail?.controller.abort()
+    selectedDetail = null
     detail.value = null
     events.value = []
     lastSeq.value = 0
-    listError.value = null
+    detailLoading.value = false
     detailError.value = null
     streamError.value = null
+  }
+
+  async function showDetail(id: string): Promise<void> {
+    closeDetail()
+    const controller = new AbortController()
+    selectedDetail = { id, controller, readId: 0, visibleReads: 0 }
+    await loadDetail(id)
+    if (controller.signal.aborted || detail.value === null) return
+
+    // Fetch history after the snapshot so a terminal status includes its committed event.
+    await loadEvents(id)
+    if (!controller.signal.aborted && !detailIsTerminal.value) {
+      openStream(id)
+    }
+  }
+
+  async function updateTask(
+    id: string,
+    action: (id: string, signal: AbortSignal) => Promise<Task>,
+  ): Promise<boolean> {
+    const scope = scopeFor(id)
+    if (scope === null) return false
+    const signal = scope.controller.signal
+    const readId = scope.readId
+    try {
+      const updated = await action(id, signal)
+      if (signal.aborted) return false
+      if (scope.readId === readId) {
+        scope.readId += 1
+        if (detail.value?.id === id) {
+          detail.value = { ...detail.value, ...updated }
+        }
+        mergeTask(updated)
+      } else {
+        void loadDetail(id, true)
+      }
+      return true
+    } catch (error) {
+      if (!signal.aborted) throw error
+      return false
+    }
+  }
+
+  async function cancel(id: string): Promise<void> {
+    await updateTask(id, api.cancelTask)
+  }
+
+  async function retry(id: string): Promise<void> {
+    const scope = scopeFor(id)
+    if (scope !== null && await updateTask(id, api.retryTask) && !scope.controller.signal.aborted) {
+      openStream(id)
+    }
+  }
+
+  function reset(): void {
+    session.abort()
+    session = new AbortController()
+    closeDetail()
+    items.value = []
+    nextCursor.value = null
+    listLoading.value = false
+    listError.value = null
+    statusFilter.value = null
+  }
+
+  function syncApiKey(): void {
+    const key = getApiKey()
+    if (key === activeKey) return
+    reset()
+    activeKey = key
+    hasApiKey.value = key !== ''
+    keyVersion.value += 1
+  }
+
+  function updateApiKey(key: string): void {
+    setApiKey(key)
+    syncApiKey()
   }
 
   return {
@@ -242,16 +329,20 @@ export const useTasksStore = defineStore('tasks', () => {
     lastSeq,
     hasMore,
     detailIsTerminal,
+    hasApiKey,
+    keyVersion,
     loadFirstPage,
     loadMore,
     setFilter,
     submit,
     loadDetail,
     loadEvents,
-    openStream,
-    closeStream,
+    showDetail,
+    closeDetail,
     cancel,
     retry,
+    syncApiKey,
+    updateApiKey,
     reset,
   }
 })

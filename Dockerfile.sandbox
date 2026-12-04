@@ -1,12 +1,16 @@
 FROM python:3.12-slim
 
+ARG USE_APT_MIRROR=1
+
 RUN set -eu; \
-    for source in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list; do \
-        if [ -f "$source" ]; then \
-            sed -i -e 's|deb.debian.org|mirrors.aliyun.com|g' \
-                -e 's|security.debian.org|mirrors.aliyun.com|g' "$source"; \
-        fi; \
-    done; \
+    if [ "$USE_APT_MIRROR" = 1 ]; then \
+        for source in /etc/apt/sources.list.d/debian.sources /etc/apt/sources.list; do \
+            if [ -f "$source" ]; then \
+                sed -i -e 's|deb.debian.org|mirrors.aliyun.com|g' \
+                    -e 's|security.debian.org|mirrors.aliyun.com|g' "$source"; \
+            fi; \
+        done; \
+    fi; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates git; \
     rm -rf /var/lib/apt/lists/*

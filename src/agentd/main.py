@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import RequestResponseEndpoint
 
+from . import __version__
 from .api import metrics_route, ops, stream, tasks
 from .config import Settings, get_settings
 from .core.logging import configure_logging, get_logger
@@ -69,7 +70,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="agentd",
-        version="0.1.0",
+        version=__version__,
         description="多租户 Agent 执行平台",
         lifespan=lifespan,
     )

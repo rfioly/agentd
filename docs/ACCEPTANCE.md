@@ -8,13 +8,27 @@
 | 0 骨架 | 7 个测试 | `/healthz` 不碰依赖（把 probe 换成会抛异常的函数仍 200）、`/readyz` 依赖挂时 503 并点名、每响应带 32 位 trace_id |
 | 1 Agent 循环 | 工具循环测试 | 5 个内置工具，超时/未知工具/坏参数三条换路径都覆盖 |
 | 2 服务化 | [acceptance/stage2.md](acceptance/stage2.md) | 50 passed；一次任务 9 条事件 `pending → running → 9×events → succeeded` |
-| 3 持久化与恢复 | [acceptance/stage3.md](acceptance/stage3.md) | 69 passed；心跳间隔实测 10.008s；`kill -9` 后 30 秒内被回收并跑完，`attempts` 保持 1；增量回放 `after_seq=2` 返回 3..12 |
+| 3 持久化与恢复 | [acceptance/stage3.md](acceptance/stage3.md) | 69 passed；心跳间隔实测 10.008s；`kill -9` 后心跳停止 32.419s，重启 worker 后重新入队并完成，`attempts` 保持 1；增量回放 `after_seq=2` 返回 3..12 |
 | 4 Docker 沙箱 | 本文件末节 | OOM 0.33s 被杀（`oom_killed=true`）；`pids_limit` 触发 `Cannot fork`；禁网时 `Network is unreachable`；`nano_cpus=0.5` 跑 2 秒墙钟得 1.01 CPU 秒 |
 | 4.5 磁盘配额 | 本文件末节 | 32 MiB 配额下 `dd` 停在 31 MiB，`repquota -P` 显示 `31748/32768`；多个 project 互不影响 |
 | 5 租户配额 | 本文件末节 | `rate_limit_rps=2` 打 6 次 → `202,202,429,429,429,429`；`quota_daily=1` 后全 429；`agent_quota_rejections_total{reason="rate"} 4` |
 | 6 可观测性 | 本文件末节 | 126 passed；两个 target 都 `up`；Grafana 自动加载 10 个面板；一个 `trace_id` 同时出现在 HTTP 响应头、PG 行、容器标签、worker 日志 |
-| 7 控制台与 SSE | [acceptance/stage7.md](acceptance/stage7.md) | 136 passed；10 条并发流后 `pg_stat_activity` 只有 6 个连接（不随流数增长）；`Last-Event-ID: 5` 只回 6–9 |
+| 7 控制台与 SSE | [acceptance/stage7.md](acceptance/stage7.md) | 136 passed；10 条已结束任务的并发回放后 `pg_stat_activity` 为 6 个连接；`Last-Event-ID: 5` 只回 6–9 |
 | 8 压测与文档 | [LOADTEST.md](LOADTEST.md) | 140 passed；准入层 88.3/s（500 请求 @ 50 并发，p50 549ms）；端到端 8.37/s（`max_jobs=32`）；单容器 264ms 中位；`kill -9` 后 7 个 running 任务全部恢復，终态数 4361+7=4368 |
+
+## v0.9.1 发布复核
+
+| 检查 | 本地结果 |
+|---|---|
+| Python | `make check` 通过，Ruff 格式检查覆盖 64 个文件，mypy 覆盖 45 个源文件，pytest 154 项通过 |
+| Web | `npm test` 7 项通过，类型检查和生产构建通过 |
+| 迁移 | 在全新的 PostgreSQL 上升级到 `0004 (head)`，`alembic check` 输出 `No new upgrade operations detected.` |
+| 分发与配置 | wheel 和 OpenAPI 的版本均为 `0.9.1`，Compose 配置通过校验，使用 Debian 官方源构建沙箱镜像成功 |
+| 真实任务 | 临时 PostgreSQL、Redis 和实际 Docker 沙箱中，任务提交返回 202 并执行成功，`shell` 工具调用落库。SSE 回放 seq 1–9，`Last-Event-ID: 8` 续传 seq 9 后收到 `stream_end` |
+| 演示和压测脚本 | 演示中查到容器生命周期，取消返回 200，重试响应 `attempts=2`。端到端压测脚本冒烟收到 3 个任务，3 个成功，0 个失败 |
+
+这次端到端验证使用临时工作区，ext4 硬配额采用可选配置。历史配额实测见下节。
+现有开发服务继续运行，托管 CI 待实际推送后验证。
 
 ## 阶段 4 的资源限制实测
 
@@ -65,9 +79,8 @@
 
 ## 没有做到的部分
 
-- **没有压测多机部署。** 所有数字都是单机 loopback，8.37/s 是这台机器的 Docker 上限，
-  不是架构上限。
+- **没有压测多机部署。** 所有数字都是单机 loopback，8.37/s 是测试过的本机配置中的最高端到端吞吐。
 - **没有长稳测试。** 没有 24 小时曲线，内存增长未知。
-- **没有真实模型。** `worker/local_llm.py` 是脚本化桩，所以「LLM 时延」这个维度完全缺失。
+- **没有真实模型。** `worker/local_llm.py` 是脚本化桩，指标记录的是执行桩的耗时，真实模型延迟和 token 用量待接入模型后测量。
 - **没有 TLS、没有反向代理、没有登录页、没有计费。**
 - **没有录像。** 演示脚本 `scripts/demo.sh` 可复现，但没有存成视频文件。

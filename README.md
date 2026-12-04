@@ -7,17 +7,38 @@
 
 ## 本地起服务
 
+需要 Python 3.12、Linux 或 WSL2 的 Docker 与 Compose 插件。控制台另外需要 Node.js 22。
+从仓库根目录初始化开发环境。
+
 ```bash
-cp .env.example .env
-make up          # 启动 PostgreSQL 与 Redis
-make dev         # uvicorn --reload，http://localhost:8000
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -e '.[dev]'
+test -f .env || cp .env.example .env
+make up
+make migrate
+make sandbox-image
+.venv/bin/python scripts/seed_dev.py
 ```
 
-验证：
+`seed_dev.py` 会生成本地租户和一次性显示的 API key。把 key 留在本机，在控制台输入框里使用。
+数据库和 Redis 的开发端口默认绑定 `127.0.0.1`。已有 Compose 环境在重建相应服务容器后
+采用新的端口绑定。
 
 ```bash
-curl -s localhost:8000/healthz   # {"status":"ok"}
-curl -s localhost:8000/readyz    # 依赖全通时 200，任一挂掉 503
+# 终端一，前台启动 API 和 worker
+bash scripts/restart.sh
+
+# 终端二，安装并启动控制台
+make web-install
+bash scripts/dev.sh
+```
+
+在 [本机控制台](http://127.0.0.1:5173) 提交「列出当前目录的文件」即可验证完整链路。
+`Ctrl+C` 停止对应终端启动的进程。工作区硬配额的宿主准备见下文。
+
+```bash
+curl -fsS http://127.0.0.1:8000/healthz
+curl -fsS http://127.0.0.1:8000/readyz
 ```
 
 ## Docker 沙箱
@@ -64,7 +85,7 @@ npm run dev        # http://localhost:5173，/v1 与 /readyz 代理到 8000
 npm run build      # vue-tsc --noEmit + vite build，产物在 web/dist
 ```
 
-开发时 API 需监听 0.0.0.0 或与浏览器同机；Vite 的 `server.proxy` 已把
+开发时 Vite 与 API 在同一台宿主机。Vite 的 `server.proxy` 会把
 `/v1`、`/healthz`、`/readyz` 转发到 `http://127.0.0.1:8000`。
 
 API key 存在 sessionStorage，关闭标签页即清除；不进构建产物、不写 localStorage。
@@ -74,16 +95,16 @@ Key 用 `Authorization: Bearer` 走自定义头，不塞进 URL。
 
 `GET /v1/tasks/{task_id}/stream` 是 SSE 端点，不是 WebSocket：
 
-- 浏览器 `EventSource` 断线重连会自动带 `Last-Event-ID`，服务端直接当
-  `after_seq` 用，断点续传不需要客户端状态机。
+- 控制台用 `fetch` 读取 SSE，并在意外断开后携带最后处理的 `Last-Event-ID` 重连。
+  服务端按该序号增量回放。收到 `stream_end` 后结束重连。
 - 每帧格式 `id: <seq>` / `event: task_event` / `data: <EventOut JSON>`，
   `seq` 而非 UUID，因为 seq 能直接做 `WHERE seq > after_seq`。
 - 权威数据源是 PostgreSQL：Redis pub/sub 只作唤醒信号，帧内容始终从库里取。
   否则客户端会收到两种形状的数据（Redis 消息里没有 `Event.id` 和 `created_at`）。
 - 任务到终态后补完最后一批事件再发 `event: stream_end`，客户端据此停止重连。
 - 跨租户访问返回 404 而不是 403，避免泄露任务 ID 是否存在。
-- 流内每次查询开短命 session，不复用请求作用域的连接：一条长连接会永久占住
-  连接池槽位，5 个并发流就耗尽默认池。
+- 鉴权和任务归属查询的 session 在响应开始前关闭。流内每次查询使用独立的短事务。
+  Redis 订阅不可用时，流继续按间隔轮询 PostgreSQL。
 
 `web/src/api/sse.ts` 是手写的 `fetch` 流解析器，因为 `EventSource` 不支持自定义
 请求头。`TextDecoder` 必须开 `{stream: true}`，否则 chunk 边界切断中文会乱码。
@@ -96,9 +117,8 @@ Key 用 `Authorization: Bearer` 走自定义头，不塞进 URL。
 
 ## 可观测性
 
-`/metrics` 暴露 Prometheus 指标，`docker compose --profile monitoring up -d` 起
-Prometheus + Grafana。worker 的指标在同机 `9102` 端口。九个指标见
-`src/agentd/api/metrics_route.py` 与 worker 内的注册表。
+`/metrics` 暴露 Prometheus 指标。执行 `docker compose up -d prometheus grafana` 启动监控栈。
+worker 的指标在同机 `9102` 端口，指标定义集中在 `src/agentd/core/metrics.py`。
 
 `agent_llm_tokens_total` 未统计：`LocalLLM` 不返回 usage，编造数字不如不报。
 

@@ -1,38 +1,28 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 
-import { getApiKey, setApiKey } from './api/client'
+import { useTasksStore } from './stores/tasks'
 
 const route = useRoute()
 const router = useRouter()
-
-const keyInput = ref(getApiKey())
-const saved = ref(getApiKey() !== '')
-
-const needsKey = computed(() => !saved.value)
+const store = useTasksStore()
+const keyInput = ref('')
 
 function saveKey(): void {
-  setApiKey(keyInput.value)
-  saved.value = keyInput.value.trim() !== ''
-  if (saved.value && route.name !== 'tasks') {
+  store.updateApiKey(keyInput.value)
+  keyInput.value = ''
+  if (store.hasApiKey && route.name !== 'tasks') {
     void router.push({ name: 'tasks' })
   }
 }
 
 function clearKey(): void {
-  setApiKey('')
+  store.updateApiKey('')
   keyInput.value = ''
-  saved.value = false
 }
 
-// 每次导航时重新读：用户可能在另一个标签页里清掉了。
-watch(
-  () => route.fullPath,
-  () => {
-    saved.value = getApiKey() !== ''
-  },
-)
+watch(() => route.fullPath, store.syncApiKey)
 </script>
 
 <template>
@@ -40,16 +30,15 @@ watch(
     <header class="topbar">
       <div class="brand">agentd <span>执行平台控制台</span></div>
       <div class="spacer" />
-      <RouterLink v-if="saved" to="/tasks">任务</RouterLink>
-      <button v-if="saved" class="chip" @click="clearKey">清除 Key</button>
+      <RouterLink v-if="store.hasApiKey" to="/tasks">任务</RouterLink>
+      <button v-if="store.hasApiKey" class="chip" @click="clearKey">清除 Key</button>
     </header>
 
     <main class="content">
-      <div v-if="needsKey" class="panel" style="max-width: 520px; margin: 40px auto">
+      <div v-if="!store.hasApiKey" class="panel" style="max-width: 520px; margin: 40px auto">
         <h2 class="panel-title">API Key</h2>
         <p class="muted" style="margin-top: 0">
-          粘贴租户 API key。存于 sessionStorage，关闭标签页即清除；不上传、不写入
-          localStorage，也不会进前端构建产物。
+          粘贴租户 API key。请求时会发给后端。Key 只存于 sessionStorage，关闭标签页即清除。
         </p>
         <input
           v-model="keyInput"
@@ -65,7 +54,7 @@ watch(
         </div>
       </div>
 
-      <RouterView v-else />
+      <RouterView v-else :key="`${store.keyVersion}:${route.path}`" />
     </main>
   </div>
 </template>

@@ -20,8 +20,10 @@ from uuid import UUID, uuid4
 import pytest
 from fakeredis.aioredis import FakeRedis
 from httpx import ASGITransport, AsyncClient
+from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from agentd.api import stream
 from agentd.api.stream import _format, _walk, get_stream_sessionmaker
 from agentd.config import Settings
 from agentd.deps import get_db, get_task_queue, hash_api_key
@@ -63,6 +65,7 @@ class StreamApi:
     client: AsyncClient
     sessions: async_sessionmaker[AsyncSession]
     tenant: Tenant
+    request_sessions: list[AsyncSession]
 
 
 @pytest.fixture
@@ -85,8 +88,11 @@ async def stream_api(settings: Settings) -> AsyncIterator[StreamApi]:
                 )
             )
 
+        request_sessions: list[AsyncSession] = []
+
         async def get_test_db() -> AsyncIterator[AsyncSession]:
             async with sessions() as session:
+                request_sessions.append(session)
                 yield session
 
         async with FakeRedis() as queue:
@@ -103,7 +109,7 @@ async def stream_api(settings: Settings) -> AsyncIterator[StreamApi]:
             app.dependency_overrides[get_stream_sessionmaker] = get_test_sessions
 
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
-                yield StreamApi(ac, sessions, tenant)
+                yield StreamApi(ac, sessions, tenant, request_sessions)
     finally:
         await engine.dispose()
 
@@ -322,3 +328,138 @@ async def test_stream_requires_api_key(stream_api: StreamApi) -> None:
 async def test_stream_unknown_task_is_404(stream_api: StreamApi) -> None:
     response = await stream_api.client.get(f"/v1/tasks/{uuid4()}/stream", headers=auth())
     assert response.status_code == 404
+
+
+async def finish_task(stream_api: StreamApi, task_id: UUID) -> None:
+    now = datetime.now(UTC)
+    async with stream_api.sessions.begin() as db:
+        task = await db.get(Task, task_id)
+        assert task is not None
+        task.status = TaskStatus.SUCCEEDED
+        task.finished_at = now
+        db.add(
+            Event(task_id=task_id, seq=2, type="status_changed", payload={"status": "succeeded"})
+        )
+
+
+@pytest.mark.parametrize("finish_on_status_check", [1, 2])
+async def test_stream_drains_terminal_event_after_check(
+    stream_api: StreamApi, monkeypatch: pytest.MonkeyPatch, finish_on_status_check: int
+) -> None:
+    task_id = await seed(stream_api.sessions, stream_api.tenant, seqs=[1])
+    status = stream._status
+    checks = 0
+
+    async def status_after_commit(maker, requested_id):
+        nonlocal checks
+        checks += 1
+        if checks == finish_on_status_check:
+            await finish_task(stream_api, task_id)
+        return await status(maker, requested_id)
+
+    monkeypatch.setattr(stream, "_status", status_after_commit)
+    response = await stream_api.client.get(f"/v1/tasks/{task_id}/stream", headers=auth())
+    frames = parse_frames(response.text)
+    assert event_ids(frames) == ["1", "2"]
+    assert frames[-1]["event"] == "stream_end"
+
+
+@pytest.mark.parametrize(
+    "fault", ["create", "subscribe", "subscribe_timeout", "listen", "listen_timeout"]
+)
+async def test_stream_polls_database_when_redis_loses_subscription(
+    stream_api: StreamApi, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    task_id = await seed(stream_api.sessions, stream_api.tenant, seqs=[1])
+    reached_fault = asyncio.Event()
+    committed = asyncio.Event()
+    close_calls = 0
+    fetch = stream._fetch
+
+    class BrokenPubSub:
+        async def subscribe(self, channel):
+            if fault in {"subscribe", "subscribe_timeout"}:
+                reached_fault.set()
+                if fault == "subscribe_timeout":
+                    await asyncio.Event().wait()
+                raise RedisError("injected subscription error")
+
+        async def get_message(self, **kwargs):
+            reached_fault.set()
+            if fault == "listen_timeout":
+                await asyncio.Event().wait()
+            raise RedisError("injected listener error")
+
+        async def aclose(self):
+            nonlocal close_calls
+            close_calls += 1
+
+    def pubsub(self):
+        if fault == "create":
+            reached_fault.set()
+            raise RedisError("injected pubsub creation error")
+        return BrokenPubSub()
+
+    async def write():
+        await reached_fault.wait()
+        await finish_task(stream_api, task_id)
+        committed.set()
+
+    async def fetch_after_commit(maker, requested_id, after_seq):
+        # The in-memory SQLite fixture shares one connection among all sessions.
+        if reached_fault.is_set():
+            await committed.wait()
+        return await fetch(maker, requested_id, after_seq)
+
+    monkeypatch.setattr(FakeRedis, "pubsub", pubsub)
+    monkeypatch.setattr(stream, "_fetch", fetch_after_commit)
+    monkeypatch.setattr(stream, "REDIS_BUDGET", 0.08)
+    async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+        group.create_task(write())
+        response = await stream_api.client.get(f"/v1/tasks/{task_id}/stream", headers=auth())
+
+    assert response.status_code == 200
+    frames = parse_frames(response.text)
+    assert event_ids(frames) == ["1", "2"]
+    assert frames[-1]["event"] == "stream_end"
+    assert close_calls == (0 if fault == "create" else 1)
+
+
+async def test_stream_releases_auth_transaction_before_yielding(
+    stream_api: StreamApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_id = await seed(
+        stream_api.sessions, stream_api.tenant, seqs=[1], status=TaskStatus.SUCCEEDED
+    )
+    event_source = stream._event_source
+
+    async def after_auth_cleanup(*args, **kwargs):
+        [authorization_session] = stream_api.request_sessions
+        assert not authorization_session.in_transaction()
+        async for frame in event_source(*args, **kwargs):
+            yield frame
+
+    monkeypatch.setattr(stream, "_event_source", after_auth_cleanup)
+    response = await stream_api.client.get(f"/v1/tasks/{task_id}/stream", headers=auth())
+    assert response.status_code == 200
+
+
+async def test_stream_keeps_cursor_within_database_integer_range(
+    stream_api: StreamApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task_id = await seed(
+        stream_api.sessions, stream_api.tenant, seqs=[1], status=TaskStatus.SUCCEEDED
+    )
+    fetch = stream._fetch
+
+    async def fetch_bounded(maker, requested_id, after_seq):
+        assert after_seq == 2**31 - 1
+        return await fetch(maker, requested_id, after_seq)
+
+    monkeypatch.setattr(stream, "_fetch", fetch_bounded)
+    response = await stream_api.client.get(
+        f"/v1/tasks/{task_id}/stream",
+        headers={**auth(), "Last-Event-ID": str(2**31)},
+    )
+    assert response.status_code == 200
+    assert event_ids(parse_frames(response.text)) == []
