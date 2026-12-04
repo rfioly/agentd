@@ -39,9 +39,7 @@ async def enforce_rate_limit(queue: ArqRedis, tenant: Tenant) -> None:
 async def enforce_daily_quota(db: AsyncSession, tenant: Tenant) -> datetime:
     """Check today's quota and hold the tenant lock through the caller's commit."""
     limit = (
-        await db.execute(
-            select(Tenant.quota_daily).where(Tenant.id == tenant.id).with_for_update()
-        )
+        await db.execute(select(Tenant.quota_daily).where(Tenant.id == tenant.id).with_for_update())
     ).scalar_one()
 
     now = datetime.now(UTC)

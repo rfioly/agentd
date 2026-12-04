@@ -1,4 +1,5 @@
-.PHONY: help dev test lint fmt typecheck migrate up down logs clean sandbox-image workspace-init
+.PHONY: help dev test lint fmt format-check typecheck check ci migrate up down logs clean \
+        sandbox-image workspace-init web-install web-typecheck web-build
 
 help:
 	@echo "dev        启动 uvicorn（--reload）"
@@ -12,6 +13,8 @@ help:
 	@echo "logs       docker compose logs -f"
 	@echo "sandbox-image  构建 Docker 沙箱镜像"
 	@echo "workspace-init  初始化宿主工作区配额"
+	@echo "check      lint + format-check + typecheck + test（提交前跑这个）"
+	@echo "ci         同 check，加上 alembic check"
 	@echo "clean      删除 __pycache__ / .pytest_cache / .mypy_cache / .ruff_cache"
 
 dev:
@@ -41,6 +44,25 @@ down:
 
 logs:
 	docker compose logs -f
+
+format-check:
+	.venv/bin/ruff format --check src tests
+
+# 提交前的单一入口。缺一条就会有人只跑 pytest 就推上去。
+check: lint format-check typecheck test
+
+ci: check
+	.venv/bin/alembic upgrade head
+	.venv/bin/alembic check
+
+web-install:
+	cd web && npm ci
+
+web-typecheck:
+	cd web && npm run typecheck
+
+web-build:
+	cd web && npm run build
 
 clean:
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +

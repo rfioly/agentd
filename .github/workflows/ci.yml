@@ -1,0 +1,91 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agentd
+          POSTGRES_PASSWORD: agentd
+          POSTGRES_DB: agentd
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U agentd -d agentd"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      # 必须显式给：测试里的 Settings() 读环境，默认值指向 localhost:5432，
+      # 在 CI 上恰好也是这个端口，但写死能避免以后改默认值时静默错连。
+      DATABASE_URL: postgresql+asyncpg://agentd:agentd@localhost:5432/agentd
+      REDIS_URL: redis://localhost:6379/0
+      API_KEY_SALT: ci-salt
+      # 沙箱测试需要 docker，runner 自带，但镜像要现场构建。
+      LOG_LEVEL: WARNING
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Lint
+        run: ruff check src tests scripts migrations
+
+      - name: Format check
+        run: ruff format --check src tests
+
+      - name: Type check
+        run: mypy
+
+      - name: Migration check
+        run: |
+          alembic upgrade head
+          alembic check
+
+      - name: Test
+        run: pytest -q
+
+  web:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build

@@ -162,9 +162,7 @@ async def test_tool_then_finish(registry: ToolRegistry, ctx: ToolContext) -> Non
     assert msg.tool_call_id == "c1"
 
 
-async def test_tool_failure_model_switches(
-    registry: ToolRegistry, ctx: ToolContext
-) -> None:
+async def test_tool_failure_model_switches(registry: ToolRegistry, ctx: ToolContext) -> None:
     """工具失败后，错误文本回灌，模型换另一个工具成功。"""
     llm = FakeLLM(
         [
@@ -232,9 +230,7 @@ async def test_tool_timeout(registry: ToolRegistry, ctx: ToolContext) -> None:
     assert "超时" in (last_tool_msg(llm.calls[1]).content or "")
 
 
-async def test_tool_crash_does_not_kill_loop(
-    registry: ToolRegistry, ctx: ToolContext
-) -> None:
+async def test_tool_crash_does_not_kill_loop(registry: ToolRegistry, ctx: ToolContext) -> None:
     """工具抛异常 → 兜底成错误文本，循环不崩。"""
     llm = FakeLLM(
         [
@@ -254,8 +250,7 @@ async def test_tool_crash_does_not_kill_loop(
 async def test_max_turns(registry: ToolRegistry, ctx: ToolContext) -> None:
     """模型一直调工具不收敛 → MaxTurnsExceeded。"""
     responses = [
-        LLMResponse(tool_calls=[call("echo", {"text": "再来"}, f"c{i}")])
-        for i in range(3)
+        LLMResponse(tool_calls=[call("echo", {"text": "再来"}, f"c{i}")]) for i in range(3)
     ]
     llm = FakeLLM(responses)
 
@@ -263,9 +258,7 @@ async def test_max_turns(registry: ToolRegistry, ctx: ToolContext) -> None:
         await run_agent("永远不结束", registry, llm, ctx, max_turns=3)
 
 
-async def test_assistant_tool_calls_recorded(
-    registry: ToolRegistry, ctx: ToolContext
-) -> None:
+async def test_assistant_tool_calls_recorded(registry: ToolRegistry, ctx: ToolContext) -> None:
     """assistant 的 tool_calls 必须进历史，否则模型会重复请求同一工具。"""
     llm = FakeLLM(
         [
@@ -282,9 +275,7 @@ async def test_assistant_tool_calls_recorded(
     assert assistant_msgs[0].tool_calls[0].name == "echo"
 
 
-async def test_trim_keeps_recent_and_caps_single(
-    registry: ToolRegistry, ctx: ToolContext
-) -> None:
+async def test_trim_keeps_recent_and_caps_single(registry: ToolRegistry, ctx: ToolContext) -> None:
     """超长工具结果被截断，且截断提示里带原始字符数。"""
     from agentd.agent.context import trim_messages
 

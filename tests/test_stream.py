@@ -102,9 +102,7 @@ async def stream_api(settings: Settings) -> AsyncIterator[StreamApi]:
             app.dependency_overrides[get_task_queue] = get_test_queue
             app.dependency_overrides[get_stream_sessionmaker] = get_test_sessions
 
-            async with AsyncClient(
-                transport=ASGITransport(app=app), base_url="http://test"
-            ) as ac:
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
                 yield StreamApi(ac, sessions, tenant)
     finally:
         await engine.dispose()

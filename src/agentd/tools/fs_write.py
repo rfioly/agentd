@@ -35,9 +35,7 @@ class FsWriteTool:
         content: str = args["content"]
         encoded = content.encode("utf-8")
         if len(encoded) > MAX_BYTES:
-            return ToolResult.failure(
-                f"内容过大：{len(encoded)} 字节，上限 {MAX_BYTES} 字节"
-            )
+            return ToolResult.failure(f"内容过大：{len(encoded)} 字节，上限 {MAX_BYTES} 字节")
 
         try:
             target.parent.mkdir(parents=True, exist_ok=True)

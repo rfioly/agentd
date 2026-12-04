@@ -68,9 +68,7 @@ def get_stream_limits(request: Request) -> StreamLimits:
     读 database_url，行为非常诡异。
     """
     settings: Settings = request.app.state.settings
-    return StreamLimits(
-        keepalive_s=settings.stream_keepalive_s, budget_s=settings.stream_budget_s
-    )
+    return StreamLimits(keepalive_s=settings.stream_keepalive_s, budget_s=settings.stream_budget_s)
 
 
 def get_stream_sessionmaker() -> async_sessionmaker[AsyncSession]:
@@ -224,9 +222,7 @@ async def _event_source(
             else:
                 if message is not None:
                     # 只当唤醒信号：帧内容一律从 DB 取，保证形状一致。
-                    log.debug(
-                        "sse_wakeup", task_id=str(task_id), kind=_decode(message.get("type"))
-                    )
+                    log.debug("sse_wakeup", task_id=str(task_id), kind=_decode(message.get("type")))
 
             got_one = False
             async for event in _walk(maker, task_id, last_seq):

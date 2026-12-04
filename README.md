@@ -2,6 +2,9 @@
 
 多租户 Agent 执行平台。给一个任务，平台在隔离沙箱里跑完，全程有事件流可回放。
 
+![控制台](docs/images/console-list.png)
+
+
 ## 本地起服务
 
 ```bash
@@ -195,7 +198,11 @@ journalctl -u agentd-worker --no-pager | grep -F -- "$TRACE"
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 组件图、一次提交的生命周期、三条恢复路径、四层资源限制、选型理由 |
 | [docs/ADR.md](docs/ADR.md) | 八个决策记录，每条都写了代价 |
 | [docs/LOADTEST.md](docs/LOADTEST.md) | 压测报告与原始数字，含「这个报告不能声称什么」 |
+| [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md) | 十个阶段的验收证据与实测数字，含「没有做到的部分」 |
+| [docs/acceptance/](docs/acceptance/) | 阶段 2 / 3 / 7 的原始验收记录 |
 | [docs/results/](docs/results/) | 压测原始 JSON 输出 |
+| [CHANGELOG.md](CHANGELOG.md) | 每个里程碑改了什么、为什么 |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | 开发环境、提交前检查、代码约定 |
 
 ## 命令
 
