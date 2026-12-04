@@ -82,11 +82,13 @@ class Task(Base):
     trace_id: Mapped[str] = mapped_column(String(32))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
         Index("ix_tasks_tenant_created_at", tenant_id, created_at.desc()),
         Index("ix_tasks_status", status),
+        Index("ix_tasks_status_heartbeat", status, heartbeat_at),
     )
 
 
