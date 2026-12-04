@@ -5,7 +5,8 @@ from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from time import monotonic_ns
+from typing import Any, cast
 from uuid import UUID
 
 import structlog
@@ -25,6 +26,7 @@ from ..task_state import append_event, change_status
 from ..tools.base import ToolContext
 from ..tools.builtin import build_default_registry
 from .local_llm import LocalLLM
+from .tool_calls import TOOL_COMPLETED, PendingToolCall, append_tool_call
 
 log = get_logger(__name__)
 HEARTBEAT_INTERVAL = 10
@@ -158,15 +160,32 @@ async def run_agent_task(ctx: dict[str, Any], task_id: str) -> None:
     if task is None:
         return
     llm: LLM = ctx.get("llm") or LocalLLM()
+    pending_calls: dict[str, PendingToolCall] = {}
 
     async def emit(event_type: str, payload: dict[str, Any]) -> None:
-        if await queue.get(cancel_key(task.id)):
+        received_ns = monotonic_ns()
+        cancel_requested = bool(await queue.get(cancel_key(task.id)))
+        if cancel_requested and event_type not in TOOL_COMPLETED:
             raise Cancelled
         async with maker.begin() as db:
             current = await _own_run(db, task)
             if current is None:
                 raise Cancelled
-            await append_event(db, current, event_type, payload)
+            if event_type in TOOL_COMPLETED:
+                call = pending_calls.pop(cast(str, payload["id"]), None)
+                if call is not None:
+                    payload = {**payload, "call_seq": call.event_seq}
+                    await append_tool_call(db, current, call, payload, received_ns)
+            event = await append_event(db, current, event_type, payload)
+            if event_type == "tool_call":
+                pending_calls[cast(str, payload["id"])] = PendingToolCall(
+                    name=cast(str, payload["name"]),
+                    args=cast(dict[str, Any], payload["args"]),
+                    event_seq=event.seq,
+                    started_ns=received_ns,
+                )
+        if cancel_requested:
+            raise Cancelled
 
     set_trace_id(task.trace_id)
     heartbeat = asyncio.create_task(_heartbeat(maker, task), name=f"heartbeat:{task_id}")

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -23,7 +24,7 @@ from .registry import ToolRegistry
 log = structlog.get_logger(__name__)
 
 EmitFn = Callable[[str, dict[str, Any]], Awaitable[None]]
-"""事件回调。阶段 2 会把它接到 Redis pub/sub，现在只用于测试断言。"""
+"""事件回调。服务层用它持久化事件与工具结果。"""
 
 
 class MaxTurnsExceeded(RuntimeError):
@@ -63,12 +64,19 @@ def _render_result(result: ToolResult) -> str:
         return "成功（无输出）"
     if isinstance(result.data, str):
         return result.data
-    import json
-
     try:
         return json.dumps(result.data, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         return str(result.data)
+
+
+def _event_tool_data(data: object) -> object:
+    # Preserve structured tool results and render non-JSON values as text.
+    try:
+        result: object = json.loads(json.dumps(data, default=str, allow_nan=False))
+    except (TypeError, ValueError):
+        return str(data)
+    return result
 
 
 async def run_agent(
@@ -126,54 +134,45 @@ async def _execute_call(
     """执行单个工具调用，永远返回一条 tool 消息，不抛异常。"""
     await emit("tool_call", {"id": call.id, "name": call.name, "args": call.arguments})
 
+    async def error_message(reason: str, message: str) -> Message:
+        await emit(
+            "tool_error", {"id": call.id, "name": call.name, "reason": reason, "error": message}
+        )
+        return Message(role="tool", content=message, tool_call_id=call.id)
+
     tool = registry.get(call.name)
     if tool is None:
-        await emit("tool_error", {"id": call.id, "name": call.name, "reason": "unknown_tool"})
         available = ", ".join(t.name for t in registry.all())
-        return Message(
-            role="tool",
-            content=f"错误：未知工具 {call.name}，可用工具：{available}",
-            tool_call_id=call.id,
+        return await error_message(
+            "unknown_tool", f"错误：未知工具 {call.name}，可用工具：{available}"
         )
 
     validation_error = _validate(tool.parameters, call.arguments)
     if validation_error is not None:
-        await emit(
-            "tool_error", {"id": call.id, "name": call.name, "reason": "bad_args"}
-        )
-        return Message(
-            role="tool",
-            content=f"错误：参数不合法（{validation_error}）",
-            tool_call_id=call.id,
-        )
+        return await error_message("bad_args", f"错误：参数不合法（{validation_error}）")
 
     try:
         async with asyncio.timeout(tool.timeout):
             result = await tool.run(call.arguments, ctx)
     except TimeoutError:
-        await emit("tool_error", {"id": call.id, "name": call.name, "reason": "timeout"})
-        return Message(
-            role="tool",
-            content=f"错误：工具 {call.name} 超时（{tool.timeout}s）",
-            tool_call_id=call.id,
-        )
+        return await error_message("timeout", f"错误：工具 {call.name} 超时（{tool.timeout}s）")
     except asyncio.CancelledError:
-        # 取消要往上冒泡，不能被吞成一条 tool 消息——否则任务被取消后
-        # 循环还会继续跑下一轮。
+        # 取消要往上冒泡，不能被吞成一条 tool 消息。
         raise
-    except Exception as exc:  # 工具实现有 bug 时兜底，不让整个任务崩掉
+    except Exception as exc:
         log.warning("tool_crashed", tool=call.name, exc_info=exc)
-        await emit(
-            "tool_error", {"id": call.id, "name": call.name, "reason": "exception"}
-        )
-        return Message(
-            role="tool",
-            content=f"错误：工具 {call.name} 抛出异常 {type(exc).__name__}: {exc}",
-            tool_call_id=call.id,
+        return await error_message(
+            "exception", f"错误：工具 {call.name} 抛出异常 {type(exc).__name__}: {exc}"
         )
 
     await emit(
         "tool_result",
-        {"id": call.id, "name": call.name, "ok": result.ok},
+        {
+            "id": call.id,
+            "name": call.name,
+            "ok": result.ok,
+            "result": _event_tool_data(result.data),
+            "error": None if result.ok else result.error or "未知错误",
+        },
     )
     return Message(role="tool", content=_render_result(result), tool_call_id=call.id)

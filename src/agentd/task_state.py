@@ -11,10 +11,12 @@ from .models import Event, Task, TaskStatus
 
 async def append_event(
     db: AsyncSession, task: Task, event_type: str, payload: dict[str, Any]
-) -> None:
+) -> Event:
     # After creation, callers hold the task row lock while allocating a sequence.
     latest = await db.scalar(select(func.max(Event.seq)).where(Event.task_id == task.id))
-    db.add(Event(task_id=task.id, seq=(latest or 0) + 1, type=event_type, payload=payload))
+    event = Event(task_id=task.id, seq=(latest or 0) + 1, type=event_type, payload=payload)
+    db.add(event)
+    return event
 
 
 async def change_status(

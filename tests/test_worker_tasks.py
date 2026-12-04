@@ -236,3 +236,42 @@ async def test_worker_ignores_deliveries_from_older_attempt(worker_db, redis, su
     result, events = await read_task(worker_db, task.id)
     assert result.status == TaskStatus.PENDING
     assert not events
+
+
+async def test_worker_persists_tool_records_with_measured_duration(worker_db, redis):
+    from agentd.agent.llm import ToolCall as LLMToolCall
+    from agentd.models import ToolCall
+
+    class CallsLLM:
+        async def chat(self, messages, tools=None):
+            if messages[-1].role == "tool":
+                return LLMResponse(content="done")
+            return LLMResponse(
+                tool_calls=[
+                    LLMToolCall("success", "shell", {"cmd": "printf stage3"}),
+                    LLMToolCall("unknown", "unregistered", {}),
+                    LLMToolCall("invalid", "shell", {}),
+                ]
+            )
+
+    task = await add_task(worker_db)
+    ctx = {"db": worker_db, "redis": redis, "llm": CallsLLM()}
+    await run_agent_task(ctx, str(task.id))
+    async with worker_db() as db:
+        calls = (
+            await db.scalars(
+                select(ToolCall).where(ToolCall.task_id == task.id).order_by(ToolCall.seq)
+            )
+        ).all()
+    assert [call.seq for call in calls] == [1, 2, 3]
+    assert [call.status for call in calls] == ["ok", "unknown_tool", "bad_args"]
+    assert calls[0].args == {"cmd": "printf stage3"}
+    assert calls[0].result["stdout"] == "stage3"
+    assert calls[1].error and calls[2].error
+    assert all(call.duration_ms and call.duration_ms > 0 for call in calls)
+
+    _, events = await read_task(worker_db, task.id)
+    call_events = {event.payload["id"]: event.seq for event in events if event.type == "tool_call"}
+    for event in events:
+        if event.type in {"tool_result", "tool_error"}:
+            assert event.payload["call_seq"] == call_events[event.payload["id"]]
