@@ -275,3 +275,115 @@ async def test_worker_persists_tool_records_with_measured_duration(worker_db, re
     for event in events:
         if event.type in {"tool_result", "tool_error"}:
             assert event.payload["call_seq"] == call_events[event.payload["id"]]
+
+
+async def test_saturated_tenant_claim_defers_but_other_tenant_can_run(worker_db, redis):
+    from agentd.worker.tasks import ClaimOutcome, _claim
+
+    first = await add_task(worker_db)
+    other = await add_task(worker_db)
+    async with worker_db.begin() as db:
+        tenant = await db.get(Tenant, first.tenant_id)
+        assert tenant is not None
+        tenant.quota_concurrent = 1
+        second = Task(tenant_id=tenant.id, input=first.input, trace_id="quota-second")
+        db.add(second)
+
+    assert (await _claim(worker_db, redis, first.id, None))[0] == ClaimOutcome.RUN
+    assert (await _claim(worker_db, redis, second.id, None))[0] == ClaimOutcome.DEFER
+    assert (await _claim(worker_db, redis, other.id, None))[0] == ClaimOutcome.RUN
+    still_pending, events = await read_task(worker_db, second.id)
+    assert still_pending.status == TaskStatus.PENDING and not events
+
+
+async def test_deferral_preserves_pending_and_delivery_is_claimable(worker_db, redis):
+    from agentd.worker.tasks import _claim, _finish
+
+    first = await add_task(worker_db)
+    async with worker_db.begin() as db:
+        tenant = await db.get(Tenant, first.tenant_id)
+        assert tenant is not None
+        tenant.quota_concurrent = 1
+        blocked = Task(tenant_id=tenant.id, input=first.input, trace_id="will-defer")
+        db.add(blocked)
+
+    _, active = await _claim(worker_db, redis, first.id, None)
+    assert active is not None
+    submitted = []
+
+    async def enqueue(function, task_id, *, _job_id, _defer_by):
+        submitted.append((function, task_id, _job_id, _defer_by))
+
+    redis.enqueue_job = enqueue
+    await run_agent_task({"db": worker_db, "redis": redis}, str(blocked.id))
+    [(function, identifier, delivery, delay)] = submitted
+    assert function == "run_agent_task" and identifier == str(blocked.id)
+    assert delivery.startswith(f"{blocked.id}:1:defer:")
+    assert timedelta(seconds=5) <= delay <= timedelta(seconds=7)
+    assert (await read_task(worker_db, blocked.id))[0].status == TaskStatus.PENDING
+
+    await _finish(worker_db, redis, active, TaskStatus.SUCCEEDED)
+    await run_agent_task({"db": worker_db, "redis": redis, "job_id": delivery}, str(blocked.id))
+    assert (await read_task(worker_db, blocked.id))[0].status == TaskStatus.SUCCEEDED
+
+
+async def test_worker_heartbeat_renews_the_slot(worker_db, redis, monkeypatch):
+    import asyncio
+
+    from agentd.models import TaskSlot
+    from agentd.worker.tasks import _claim, _heartbeat
+
+    task = await add_task(worker_db)
+    _, claimed = await _claim(worker_db, redis, task.id, None)
+    assert claimed is not None
+
+    async def read_beat():
+        async with worker_db() as db:
+            slot = await db.get(TaskSlot, task.id)
+            assert slot is not None
+            return slot.heartbeat_at
+
+    acquired = await read_beat()
+    assert acquired is not None
+    monkeypatch.setattr("agentd.worker.tasks.HEARTBEAT_INTERVAL", 0.02)
+    heartbeat = asyncio.create_task(_heartbeat(worker_db, claimed))
+    try:
+        async with asyncio.timeout(2):
+            for _ in range(100):
+                if (await read_beat()) != acquired:
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                pytest.fail("slot heartbeat did not advance")
+    finally:
+        heartbeat.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await heartbeat
+
+
+async def test_old_worker_finish_cannot_release_recovered_run_slot(worker_db, redis):
+    from agentd.models import TaskSlot
+    from agentd.worker.tasks import _claim, _finish
+
+    task = await add_task(worker_db)
+    _, old = await _claim(worker_db, redis, task.id, None)
+    assert old is not None
+    async with worker_db.begin() as db:
+        row = await db.get(Task, task.id)
+        slot = await db.get(TaskSlot, task.id)
+        assert row is not None and slot is not None
+        row.heartbeat_at = slot.heartbeat_at = datetime.now(UTC) - timedelta(seconds=40)
+
+    await recover_stale_tasks(worker_db)
+    _, recovered = await _claim(worker_db, redis, task.id, None)
+    assert recovered is not None and recovered.started_at != old.started_at
+    assert recovered.attempts == old.attempts
+    await _finish(worker_db, redis, old, TaskStatus.SUCCEEDED)
+
+    async with worker_db() as db:
+        assert await db.get(TaskSlot, task.id) is not None
+        current = await db.get(Task, task.id)
+        assert current is not None and current.status == TaskStatus.RUNNING
+    await _finish(worker_db, redis, recovered, TaskStatus.SUCCEEDED)
+    async with worker_db() as db:
+        assert await db.get(TaskSlot, task.id) is None

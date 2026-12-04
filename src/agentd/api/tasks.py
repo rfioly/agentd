@@ -28,6 +28,7 @@ from ..schemas import (
     ToolCallOut,
 )
 from ..task_state import change_status
+from .limits import enforce_daily_quota, enforce_rate_limit
 
 router = APIRouter(prefix="/v1/tasks", tags=["tasks"])
 log = get_logger(__name__)
@@ -78,7 +79,14 @@ def _decode_cursor(cursor: str) -> tuple[datetime, UUID]:
 async def create_task(
     body: TaskCreate, tenant: CurrentTenant, db: Db, queue: TaskQueue
 ) -> TaskAccepted:
-    task = Task(tenant_id=tenant.id, input=body.input, trace_id=new_trace_id())
+    await enforce_rate_limit(queue, tenant)
+    accepted_at = await enforce_daily_quota(db, tenant)
+    task = Task(
+        tenant_id=tenant.id,
+        input=body.input,
+        trace_id=new_trace_id(),
+        created_at=accepted_at,
+    )
     db.add(task)
     await db.flush()
     event = await change_status(db, task, TaskStatus.PENDING)

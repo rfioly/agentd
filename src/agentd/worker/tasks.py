@@ -3,26 +3,31 @@
 import asyncio
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic_ns
+from time import monotonic_ns, time
 from typing import Any, cast
 from uuid import UUID
 
 import structlog
 from arq.connections import ArqRedis
 from arq.jobs import Job, JobStatus
+from redis.exceptions import RedisError
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..agent.llm import LLM
 from ..agent.loop import run_agent
+from ..api.limits import quota_rejections
+from ..core.constants import HEARTBEAT_INTERVAL, STALE_AFTER
 from ..core.logging import get_logger
 from ..core.trace import clear_trace_id, set_trace_id
 from ..models import Event, Task, TaskStatus
 from ..queue import JOB_TIMEOUT, enqueue_task, is_cancel_requested, job_id, publish_event
 from ..sandbox.docker_sandbox import DockerSandbox
+from ..slot import acquire_execution_slot, purge_expired_slots, refresh_slot, release_slot
 from ..task_state import append_event, change_status
 from ..tools.base import ToolContext
 from ..tools.builtin import build_default_registry
@@ -30,9 +35,15 @@ from .local_llm import LocalLLM
 from .tool_calls import TOOL_COMPLETED, PendingToolCall, append_tool_call
 
 log = get_logger(__name__)
-HEARTBEAT_INTERVAL = 10
-STALE_AFTER = timedelta(seconds=30)
 RECOVERY_DELIVERY = ":recovery:"
+DEFER_DELIVERY = ":defer:"
+DEFER_SECONDS = 5
+
+
+class ClaimOutcome(StrEnum):
+    RUN = "run"
+    SKIP = "skip"
+    DEFER = "defer"
 
 
 class Cancelled(Exception):
@@ -55,6 +66,7 @@ async def recover_stale_tasks(maker: async_sessionmaker[AsyncSession]) -> list[E
             events.append(
                 await change_status(db, task, TaskStatus.PENDING, reason="worker_recovery")
             )
+        await purge_expired_slots(db, cutoff=cutoff)
     return events
 
 
@@ -76,6 +88,8 @@ async def enqueue_pending_tasks(ctx: dict[str, Any]) -> None:
         )
     for task_id, attempts, seq, payload in pending:
         canonical_id = job_id(task_id, attempts)
+        if await queue.get(_deferred_key(canonical_id)):
+            continue
         if (
             seq is not None
             and payload is not None
@@ -88,6 +102,41 @@ async def enqueue_pending_tasks(ctx: dict[str, Any]) -> None:
             )
         else:
             await enqueue_task(queue, task_id, attempts)
+
+
+def _deferred_key(canonical_id: str) -> str:
+    return f"agentd:quota_defer:{canonical_id}"
+
+
+async def _defer_task(
+    maker: async_sessionmaker[AsyncSession],
+    queue: ArqRedis,
+    task_id: UUID,
+    previous_attempt_id: str | None,
+) -> None:
+    async with maker() as db:
+        attempts = await db.scalar(
+            select(Task.attempts).where(Task.id == task_id, Task.status == TaskStatus.PENDING)
+        )
+    if attempts is None:
+        return
+    canonical_id = job_id(task_id, attempts)
+    if previous_attempt_id is not None and canonical_id != previous_attempt_id:
+        return
+
+    bucket = int(time() // DEFER_SECONDS)
+    delay = DEFER_SECONDS + task_id.int % 3
+    try:
+        await queue.enqueue_job(
+            "run_agent_task",
+            str(task_id),
+            _job_id=f"{canonical_id}{DEFER_DELIVERY}{bucket}",
+            _defer_by=timedelta(seconds=delay),
+        )
+        # Reconciliation should leave the already-scheduled delivery its backoff.
+        await queue.set(_deferred_key(canonical_id), "1", ex=delay)
+    except RedisError:
+        log.warning("task_quota_redelivery_deferred", task_id=str(task_id))
 
 
 async def _own_run(db: AsyncSession, task: Task) -> Task | None:
@@ -110,28 +159,40 @@ async def _heartbeat(maker: async_sessionmaker[AsyncSession], task: Task) -> Non
         try:
             async with maker.begin() as db:
                 current = await _own_run(db, task)
-                if current is None:
+                if current is None or task.started_at is None:
                     return
-                current.heartbeat_at = datetime.now(UTC)
+                now = datetime.now(UTC)
+                slot_live = await refresh_slot(
+                    db, task.id, task.attempts, started_at=task.started_at, heartbeat_at=now
+                )
+                if not slot_live:
+                    return
+                current.heartbeat_at = now
         except (SQLAlchemyError, OSError):
             log.warning("task_heartbeat_failed", task_id=str(task.id), exc_info=True)
 
 
 async def _claim(
     maker: async_sessionmaker[AsyncSession], queue: ArqRedis, task_id: UUID, arq_id: str | None
-) -> Task | None:
+) -> tuple[ClaimOutcome, Task | None]:
     async with maker.begin() as db:
         task = await db.scalar(select(Task).where(Task.id == task_id).with_for_update())
-        # An already claimed or terminal task must never be executed by a redelivery.
         if task is None or task.status != TaskStatus.PENDING:
-            return None
+            return ClaimOutcome.SKIP, None
         if arq_id is not None and arq_id != job_id(task.id, task.attempts):
-            return None
-        cancelled = await is_cancel_requested(queue, task_id)
-        status = TaskStatus.CANCELLED if cancelled else TaskStatus.RUNNING
-        event = await change_status(db, task, status)
+            return ClaimOutcome.SKIP, None
+        if await is_cancel_requested(queue, task_id):
+            event = await change_status(db, task, TaskStatus.CANCELLED)
+            outcome = ClaimOutcome.SKIP
+        else:
+            claimed_at = await acquire_execution_slot(db, task)
+            if claimed_at is None:
+                quota_rejections.labels(reason="concurrent").inc()
+                return ClaimOutcome.DEFER, None
+            event = await change_status(db, task, TaskStatus.RUNNING, now=claimed_at)
+            outcome = ClaimOutcome.RUN
     await publish_event(queue, event)
-    return None if cancelled else task
+    return outcome, task if outcome == ClaimOutcome.RUN else None
 
 
 async def _finish(
@@ -146,6 +207,9 @@ async def _finish(
 ) -> None:
     async with maker.begin() as db:
         current = await _own_run(db, task)
+        if task.started_at is None:
+            return
+        await release_slot(db, task.id, task.attempts, started_at=task.started_at)
         if current is None:
             return
         # Serialize this final check against the API's cancel endpoint.
@@ -161,8 +225,15 @@ async def run_agent_task(ctx: dict[str, Any], task_id: str) -> None:
     maker: async_sessionmaker[AsyncSession] = ctx["db"]
     queue: ArqRedis = ctx["redis"]
     delivery_id: str | None = ctx.get("job_id")
-    attempt_id = delivery_id.split(RECOVERY_DELIVERY, 1)[0] if delivery_id is not None else None
-    task = await _claim(maker, queue, UUID(task_id), attempt_id)
+    attempt_id = (
+        delivery_id.split(RECOVERY_DELIVERY, 1)[0].split(DEFER_DELIVERY, 1)[0]
+        if delivery_id is not None
+        else None
+    )
+    identifier = UUID(task_id)
+    outcome, task = await _claim(maker, queue, identifier, attempt_id)
+    if outcome == ClaimOutcome.DEFER:
+        await _defer_task(maker, queue, identifier, attempt_id)
     if task is None:
         return
     llm: LLM = ctx.get("llm") or LocalLLM()

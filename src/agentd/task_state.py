@@ -20,9 +20,14 @@ async def append_event(
 
 
 async def change_status(
-    db: AsyncSession, task: Task, status: TaskStatus, *, reason: str | None = None
+    db: AsyncSession,
+    task: Task,
+    status: TaskStatus,
+    *,
+    reason: str | None = None,
+    now: datetime | None = None,
 ) -> Event:
-    now = datetime.now(UTC)
+    now = now if now is not None else datetime.now(UTC)
     task.status = status
     if status == TaskStatus.PENDING:
         task.started_at = task.finished_at = task.heartbeat_at = None

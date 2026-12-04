@@ -92,6 +92,24 @@ class Task(Base):
     )
 
 
+class TaskSlot(Base):
+    """One live concurrency lease per task."""
+
+    __tablename__ = "task_slots"
+
+    task_id: Mapped[UUID] = mapped_column(
+        ForeignKey("tasks.id", ondelete="CASCADE"), primary_key=True
+    )
+    tenant_id: Mapped[UUID] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"))
+    attempt: Mapped[int] = mapped_column(Integer)
+    acquired_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (Index("ix_task_slots_tenant", tenant_id, heartbeat_at, acquired_at),)
+
+
 class Event(Base):
     __tablename__ = "events"
 
