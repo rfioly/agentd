@@ -1,4 +1,4 @@
-.PHONY: help dev test lint fmt typecheck migrate up down logs clean sandbox-image
+.PHONY: help dev test lint fmt typecheck migrate up down logs clean sandbox-image workspace-init
 
 help:
 	@echo "dev        启动 uvicorn（--reload）"
@@ -11,6 +11,7 @@ help:
 	@echo "down       docker compose down"
 	@echo "logs       docker compose logs -f"
 	@echo "sandbox-image  构建 Docker 沙箱镜像"
+	@echo "workspace-init  初始化宿主工作区配额"
 	@echo "clean      删除 __pycache__ / .pytest_cache / .mypy_cache / .ruff_cache"
 
 dev:
@@ -47,3 +48,6 @@ clean:
 
 sandbox-image:
 	docker build -t agentd-sandbox:latest -f Dockerfile.sandbox .
+
+workspace-init:
+	sudo bash scripts/setup_workspace_quota.sh

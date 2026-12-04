@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -36,6 +37,12 @@ class Settings(BaseSettings):
     )
     api_host: str = Field(default="0.0.0.0")
     api_port: int = Field(default=8000)
+
+    # --- 工作区磁盘配额 ---
+    workspace_quota_root: Path = Path("/var/lib/agentd/workspaces")
+    workspace_disk_mb: int = Field(default=64, ge=1)
+    workspace_inode_limit: int = Field(default=4096, ge=1)
+    require_workspace_quota: bool = False
 
     # --- 超时（秒）---
     readyz_timeout: float = Field(default=2.0, description="/readyz 探测 DB/Redis 的超时")

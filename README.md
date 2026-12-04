@@ -23,8 +23,24 @@ curl -s localhost:8000/readyz    # 依赖全通时 200，任一挂掉 503
 再启动 worker `./.venv/bin/arq agentd.worker.settings.WorkerSettings`。沙箱禁止联网，
 根文件系统只读，任务目录挂载为 `/work`。worker 使用宿主的数字 UID/GID 读写这个目录。
 
-`disk_mb` 约束容器的 `/tmp` tmpfs。`/work` 是宿主 bind mount，其容量由宿主文件系统
-管理。沙箱 stdout 和 stderr 各保留最多 64 KiB。
+沙箱 stdout 和 stderr 各保留最多 64 KiB。
+
+### 工作区磁盘配额
+
+在运行 Docker 的 Linux 宿主安装 `quota` 和 `e2fsprogs` 后运行 `make workspace-init`，
+再执行 `make migrate`。默认在 `/var/lib/agentd/workspaces` 挂载支持 project quota 的
+ext4 loop 文件系统。初始化脚本会保留已有镜像与数据。可以在首次初始化前通过
+`AGENTD_WORKSPACE_DISK_GB` 指定稀疏镜像的 GiB 上限。镜像的宿主占用可增长到该上限，部署时按上限预留空间。
+释放后的块供 loop 文件系统复用。
+
+每次执行的 `/work` 共享同一个工作目录，默认硬限额为 64 MiB 和 4096 个 inode。
+Docker 的单文件大小限制和每秒巡检也会生效。`disk_mb` 同时限制容器 `/tmp` tmpfs。
+工具结果报告 `quota_enforced`、`quota_exceeded` 和结束时采样的 `disk_usage_bytes`。
+
+生产 worker 设置 `REQUIRE_WORKSPACE_QUOTA=true`，配额无法建立时任务失败。
+本地开发默认允许临时目录降级，结果显示 `quota_enforced=false`。该路径使用单文件上限与
+每秒巡检，写入在两次采样之间仍可能增长。worker 需要在已配置的挂载点通过非交互 sudo
+执行 `chattr` 和 `setquota`。生产授权应限定到专用挂载点和工作目录。
 
 ## 租户配额
 
@@ -64,6 +80,7 @@ make logs        # 看容器日志
 - [x] 阶段 2 · 服务化：API + 队列 + Worker
 - [x] 阶段 3 · 持久化与断点恢复
 - [x] 阶段 4 · Docker 沙箱执行
+- [x] 阶段 4.5 · 工作区磁盘配额
 - [x] 阶段 5 · 多租户与配额
 - [ ] 阶段 6 · 可观测性
 - [ ] 阶段 7 · Vue 3 + TypeScript 控制台

@@ -4,8 +4,6 @@ import asyncio
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import monotonic_ns, time
 from typing import Any, cast
 from uuid import UUID
@@ -27,12 +25,15 @@ from ..core.trace import clear_trace_id, set_trace_id
 from ..models import Event, Task, TaskStatus
 from ..queue import JOB_TIMEOUT, enqueue_task, is_cancel_requested, job_id, publish_event
 from ..sandbox.docker_sandbox import DockerSandbox
+from ..sandbox.limits import SandboxLimits
+from ..sandbox.quota import WorkspaceQuotaManager
 from ..slot import acquire_execution_slot, purge_expired_slots, refresh_slot, release_slot
 from ..task_state import append_event, change_status
 from ..tools.base import ToolContext
 from ..tools.builtin import build_default_registry
 from .local_llm import LocalLLM
 from .tool_calls import TOOL_COMPLETED, PendingToolCall, append_tool_call
+from .workspaces import task_workspace
 
 log = get_logger(__name__)
 RECOVERY_DELIVERY = ":recovery:"
@@ -238,6 +239,9 @@ async def run_agent_task(ctx: dict[str, Any], task_id: str) -> None:
         return
     llm: LLM = ctx.get("llm") or LocalLLM()
     sandbox: DockerSandbox | None = ctx.get("sandbox")
+    manager: WorkspaceQuotaManager | None = ctx.get("workspace_manager")
+    workspace_disk_mb: int = ctx.get("workspace_disk_mb", SandboxLimits().disk_mb)
+    require_workspace_quota: bool = ctx.get("require_workspace_quota", False)
     pending_calls: dict[str, PendingToolCall] = {}
 
     async def emit(event_type: str, payload: dict[str, Any]) -> None:
@@ -273,9 +277,20 @@ async def run_agent_task(ctx: dict[str, Any], task_id: str) -> None:
             try:
                 # Leave time to persist timeout state before ARQ's hard deadline.
                 async with asyncio.timeout(JOB_TIMEOUT - 1):
-                    with TemporaryDirectory(prefix="agentd-") as tmp:
+                    async with task_workspace(
+                        task.id,
+                        task.started_at,
+                        manager,
+                        required=require_workspace_quota,
+                        sandbox=sandbox,
+                    ) as workspace:
                         tools = build_default_registry(sandbox)
-                        tool_ctx = ToolContext(task_id, task.trace_id, Path(tmp))
+                        tool_ctx = ToolContext(
+                            task_id,
+                            task.trace_id,
+                            workspace.root,
+                            {"workspace_quota": workspace, "workspace_disk_mb": workspace_disk_mb},
+                        )
                         output = await run_agent(task.input, tools, llm, tool_ctx, emit=emit)
             except Cancelled:
                 await _finish(maker, queue, task, TaskStatus.CANCELLED)

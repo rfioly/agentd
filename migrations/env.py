@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from agentd.config import Settings
 from agentd.models import Base
+from agentd.sandbox import quota  # noqa: F401  # Register workspace metadata.
 
 config = context.config
 if config.config_file_name is not None:

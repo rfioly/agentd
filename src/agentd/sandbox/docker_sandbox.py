@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from codecs import getincrementaldecoder
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
@@ -13,18 +14,23 @@ from math import isfinite
 from pathlib import Path, PurePosixPath
 from threading import Event
 from time import monotonic
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 from docker.models.containers import Container
-from docker.types import LogConfig
+from docker.types import LogConfig, Mount, Ulimit
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import ReadTimeout, RequestException
 from urllib3.exceptions import ReadTimeoutError
 
 from ..core.logging import get_logger
 from .limits import SandboxLimits
+from .watchdog import DiskWatchdog
+
+if TYPE_CHECKING:
+    from .quota import WorkspaceQuota
 
 log = get_logger(__name__)
 
@@ -32,6 +38,9 @@ _WAIT_SLICE_S = 0.5
 _DOCKER_REQUEST_S = 5.0
 _ORPHAN_AGE_S = 300.0
 _ORPHAN_GRACE_S = 30.0
+_QUOTA_ERROR = re.compile(
+    "Disk quota exceeded|No space left on device|File too large", re.IGNORECASE
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +52,9 @@ class SandboxResult:
     truncated: bool
     oom_killed: bool
     timed_out: bool = False
+    disk_usage_bytes: int = 0
+    quota_exceeded: bool = False
+    quota_enforced: bool = False
 
 
 class SandboxUnavailable(RuntimeError):
@@ -110,6 +122,7 @@ class DockerSandbox:
         task_id: str,
         trace_id: str,
         cwd: str | None = None,
+        workspace_quota: WorkspaceQuota | None = None,
     ) -> SandboxResult:
         if limits.allow_network:
             raise ValueError("Sandbox network access is disabled")
@@ -124,7 +137,15 @@ class DockerSandbox:
         cancelled = Event()
         execution = asyncio.create_task(
             asyncio.to_thread(
-                self._run_sync, cmd, workdir, limits, task_id, trace_id, cwd, cancelled
+                self._run_sync,
+                cmd,
+                workdir,
+                limits,
+                task_id,
+                trace_id,
+                cwd,
+                cancelled,
+                workspace_quota,
             )
         )
         try:
@@ -153,8 +174,12 @@ class DockerSandbox:
         trace_id: str,
         cwd: str | None,
         cancelled: Event,
+        workspace_quota: WorkspaceQuota | None,
     ) -> SandboxResult:
         root = workdir.resolve(strict=True)
+        quota_enforced = workspace_quota is not None and workspace_quota.project_id > 0
+        if workspace_quota is not None and workspace_quota.root != root:
+            raise ValueError("Sandbox workspace does not match its quota allocation")
         relative = Path(cwd or ".")
         target = (root / relative).resolve(strict=True)
         if relative.is_absolute() or not target.is_relative_to(root) or not target.is_dir():
@@ -171,7 +196,7 @@ class DockerSandbox:
         try:
             with self._connection() as client:
                 return self._execute(
-                    client, command, root, container_cwd, limits, labels, cancelled
+                    client, command, root, container_cwd, limits, labels, cancelled, quota_enforced
                 )
         except ImageNotFound as exc:
             raise SandboxUnavailable(f"Sandbox image {self.IMAGE} is unavailable") from exc
@@ -187,11 +212,14 @@ class DockerSandbox:
         limits: SandboxLimits,
         labels: dict[str, str],
         cancelled: Event,
+        quota_enforced: bool,
     ) -> SandboxResult:
         if cancelled.is_set():
             raise _RunCancelled
         started = monotonic()
         name = f"agentd-{uuid4().hex}"
+        watchdog = DiskWatchdog(root, limits.disk_mb)
+        fsize_bytes = limits.disk_mb * 1024 * 1024
         container = None
         try:
             # Keep the container handle if start fails. Unlike containers.run(),
@@ -208,7 +236,9 @@ class DockerSandbox:
                 network_mode="none",
                 read_only=True,
                 tmpfs={"/tmp": f"size={limits.disk_mb}m"},
-                volumes={str(root): {"bind": "/work", "mode": "rw"}},
+                # Explicit mounts reject a missing bind source. Per-file fsize is in bytes.
+                mounts=[Mount("/work", str(root), type="bind")],
+                ulimits=[Ulimit(name="fsize", soft=fsize_bytes, hard=fsize_bytes)],
                 working_dir=container_cwd,
                 user=f"{os.getuid()}:{os.getgid()}",
                 security_opt=["no-new-privileges"],
@@ -221,9 +251,9 @@ class DockerSandbox:
             if cancelled.is_set():
                 raise _RunCancelled
             container.start()
-            exit_code = self._wait(container, limits.timeout_s, cancelled)
-            timed_out = exit_code is None
-            if timed_out:
+            exit_code = self._wait(container, limits.timeout_s, cancelled, watchdog)
+            timed_out = exit_code is None and not watchdog.exceeded
+            if exit_code is None:
                 try:
                     container.kill()
                 except APIError as exc:
@@ -235,6 +265,7 @@ class DockerSandbox:
                 exit_code = int(state["ExitCode"])
             stdout, stdout_cut = self._capture(container, stdout=True)
             stderr, stderr_cut = self._capture(container, stdout=False)
+            watchdog.sample(final=True)
         finally:
             with suppress(NotFound):
                 if container is None:
@@ -253,14 +284,22 @@ class DockerSandbox:
             truncated=stdout_cut or stderr_cut,
             oom_killed=bool(state["OOMKilled"]),
             timed_out=timed_out,
+            disk_usage_bytes=watchdog.usage_bytes,
+            quota_exceeded=watchdog.exceeded or _QUOTA_ERROR.search(stderr) is not None,
+            quota_enforced=quota_enforced,
         )
 
     @staticmethod
-    def _wait(container: Container, budget: float, cancelled: Event) -> int | None:
+    def _wait(
+        container: Container, budget: float, cancelled: Event, watchdog: DiskWatchdog
+    ) -> int | None:
         # Docker's timeout is for the HTTP wait request. Poll it to let cancellation
         # clean up promptly while using one wall-clock deadline for the command.
         deadline = monotonic() + budget
         while not cancelled.is_set():
+            watchdog.sample()
+            if watchdog.exceeded:
+                return None
             remaining = deadline - monotonic()
             if remaining <= 0:
                 return None
@@ -310,6 +349,23 @@ class DockerSandbox:
         except (DockerException, RequestException, ReadTimeoutError) as exc:
             raise SandboxUnavailable(f"Docker sandbox cleanup failed: {exc}") from exc
         return count
+
+    def mounted_workspaces(self) -> set[Path]:
+        """Return managed bind sources that Docker may still be using."""
+        paths: set[Path] = set()
+        try:
+            with self._connection() as client:
+                containers = client.containers.list(
+                    all=True, filters={"label": f"{self.LABEL_MANAGED}=true"}, ignore_removed=True
+                )
+                for container in containers:
+                    for mount in container.attrs.get("Mounts", []):
+                        source = mount.get("Source")
+                        if mount.get("Destination") == "/work" and isinstance(source, str):
+                            paths.add(Path(source))
+        except (DockerException, RequestException, ReadTimeoutError) as exc:
+            raise SandboxUnavailable(f"Docker workspace inventory failed: {exc}") from exc
+        return paths
 
     def _orphan_min_age(self, container: Container) -> float:
         # Legacy or incomplete managed labels use the conservative default.

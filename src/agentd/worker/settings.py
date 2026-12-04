@@ -12,9 +12,11 @@ from ..config import get_settings
 from ..core.logging import configure_logging, get_logger
 from ..db import dispose_all, get_sessionmaker, init_engine
 from ..queue import JOB_TIMEOUT, publish_event, serialize_job
-from ..sandbox.docker_sandbox import SandboxUnavailable
+from ..sandbox.docker_sandbox import DockerSandbox, SandboxUnavailable
+from ..sandbox.quota import WorkspaceQuotaManager
 from ..tools.sandboxed import create_worker_sandbox
 from .tasks import enqueue_pending_tasks, recover_stale_tasks, run_agent_task
+from .workspaces import reap_abandoned_workspaces
 
 log = get_logger(__name__)
 
@@ -25,13 +27,26 @@ async def reconcile_tasks(ctx: dict[str, Any]) -> None:
     for event in await recover_stale_tasks(maker):
         await publish_event(queue, event)
     await enqueue_pending_tasks(ctx)
+    manager: WorkspaceQuotaManager | None = ctx.get("workspace_manager")
+    sandbox: DockerSandbox | None = ctx.get("sandbox")
+    if manager is not None and sandbox is not None:
+        await reap_abandoned_workspaces(manager, sandbox)
 
 
 async def startup(ctx: dict[str, Any]) -> None:
     settings = get_settings()
     configure_logging(settings.log_level, json_output=True)
     init_engine(settings)
-    ctx["db"] = get_sessionmaker()
+    maker = get_sessionmaker()
+    ctx["db"] = maker
+    ctx["workspace_manager"] = WorkspaceQuotaManager(
+        settings.workspace_quota_root,
+        block_mb=settings.workspace_disk_mb,
+        sessionmaker=maker,
+        inode_limit=settings.workspace_inode_limit,
+    )
+    ctx["workspace_disk_mb"] = settings.workspace_disk_mb
+    ctx["require_workspace_quota"] = settings.require_workspace_quota
     sandbox = create_worker_sandbox()
     ctx["sandbox"] = sandbox
     try:
