@@ -266,3 +266,38 @@ async def test_worker_records_heartbeat_while_task_is_running(
                             break
             finally:
                 release.set()
+
+
+async def test_worker_publishes_only_committed_events_even_when_redis_fails(
+    postgres_event_db: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    task_id = await add_task(postgres_event_db)
+    attempted: list[int] = []
+
+    async def publish(channel: str, message: str) -> int:
+        assert channel == f"task:{task_id}"
+        data = json.loads(message)
+        async with postgres_event_db() as db:
+            stored = await db.scalar(
+                select(Event).where(Event.task_id == task_id, Event.seq == data["seq"])
+            )
+            assert stored is not None
+            assert data == {"seq": stored.seq, "type": stored.type, "payload": stored.payload}
+            attempted.append(stored.seq)
+        if len(attempted) == 1:
+            raise RedisConnectionError("simulated publish failure")
+        return 1
+
+    async with FakeRedis() as queue:
+        monkeypatch.setattr(queue, "publish", publish)
+        await run_agent_task({"db": postgres_event_db, "redis": queue}, str(task_id))
+
+    assert attempted
+    assert attempted == await stored_sequences(postgres_event_db, task_id)
+    async with postgres_event_db() as db:
+        task = await db.get(Task, task_id)
+        assert task is not None and task.status == TaskStatus.SUCCEEDED

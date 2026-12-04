@@ -21,7 +21,7 @@ from ..agent.loop import run_agent
 from ..core.logging import get_logger
 from ..core.trace import clear_trace_id, set_trace_id
 from ..models import Event, Task, TaskStatus
-from ..queue import JOB_TIMEOUT, cancel_key, enqueue_task, job_id
+from ..queue import JOB_TIMEOUT, enqueue_task, is_cancel_requested, job_id, publish_event
 from ..task_state import append_event, change_status
 from ..tools.base import ToolContext
 from ..tools.builtin import build_default_registry
@@ -38,8 +38,9 @@ class Cancelled(Exception):
     """The task's tenant requested cancellation."""
 
 
-async def recover_stale_tasks(maker: async_sessionmaker[AsyncSession]) -> None:
+async def recover_stale_tasks(maker: async_sessionmaker[AsyncSession]) -> list[Event]:
     cutoff = datetime.now(UTC) - STALE_AFTER
+    events: list[Event] = []
     async with maker.begin() as db:
         tasks = await db.scalars(
             select(Task)
@@ -50,7 +51,10 @@ async def recover_stale_tasks(maker: async_sessionmaker[AsyncSession]) -> None:
             .with_for_update(skip_locked=True)
         )
         for task in tasks:
-            await change_status(db, task, TaskStatus.PENDING, reason="worker_recovery")
+            events.append(
+                await change_status(db, task, TaskStatus.PENDING, reason="worker_recovery")
+            )
+    return events
 
 
 async def enqueue_pending_tasks(ctx: dict[str, Any]) -> None:
@@ -122,11 +126,11 @@ async def _claim(
             return None
         if arq_id is not None and arq_id != job_id(task.id, task.attempts):
             return None
-        if await queue.get(cancel_key(task_id)):
-            await change_status(db, task, TaskStatus.CANCELLED)
-            return None
-        await change_status(db, task, TaskStatus.RUNNING)
-    return task
+        cancelled = await is_cancel_requested(queue, task_id)
+        status = TaskStatus.CANCELLED if cancelled else TaskStatus.RUNNING
+        event = await change_status(db, task, status)
+    await publish_event(queue, event)
+    return None if cancelled else task
 
 
 async def _finish(
@@ -144,11 +148,12 @@ async def _finish(
         if current is None:
             return
         # Serialize this final check against the API's cancel endpoint.
-        if status != TaskStatus.CANCELLED and await queue.get(cancel_key(task.id)):
+        if status != TaskStatus.CANCELLED and await is_cancel_requested(queue, task.id):
             status, output, error, reason = TaskStatus.CANCELLED, None, None, None
         current.output = output
         current.error = error
-        await change_status(db, current, status, reason=reason)
+        event = await change_status(db, current, status, reason=reason)
+    await publish_event(queue, event)
 
 
 async def run_agent_task(ctx: dict[str, Any], task_id: str) -> None:
@@ -164,7 +169,7 @@ async def run_agent_task(ctx: dict[str, Any], task_id: str) -> None:
 
     async def emit(event_type: str, payload: dict[str, Any]) -> None:
         received_ns = monotonic_ns()
-        cancel_requested = bool(await queue.get(cancel_key(task.id)))
+        cancel_requested = await is_cancel_requested(queue, task.id)
         if cancel_requested and event_type not in TOOL_COMPLETED:
             raise Cancelled
         async with maker.begin() as db:
@@ -184,6 +189,7 @@ async def run_agent_task(ctx: dict[str, Any], task_id: str) -> None:
                     event_seq=event.seq,
                     started_ns=received_ns,
                 )
+        await publish_event(queue, event)
         if cancel_requested:
             raise Cancelled
 

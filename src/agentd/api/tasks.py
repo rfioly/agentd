@@ -16,7 +16,7 @@ from ..core.logging import get_logger
 from ..core.trace import new_trace_id
 from ..deps import CurrentTenant, Db, TaskQueue
 from ..models import Event, Task, TaskStatus, ToolCall
-from ..queue import CANCEL_TTL, cancel_key, enqueue_task
+from ..queue import CANCEL_TTL, cancel_key, enqueue_task, publish_event
 from ..schemas import (
     EventOut,
     EventPage,
@@ -81,8 +81,9 @@ async def create_task(
     task = Task(tenant_id=tenant.id, input=body.input, trace_id=new_trace_id())
     db.add(task)
     await db.flush()
-    await change_status(db, task, TaskStatus.PENDING)
+    event = await change_status(db, task, TaskStatus.PENDING)
     await db.commit()
+    await publish_event(queue, event)
     await _submit(queue, task)
     return TaskAccepted.model_validate(task)
 
@@ -151,8 +152,9 @@ async def list_task_events(
 @router.post("/{task_id}/cancel")
 async def cancel_task(task_id: UUID, tenant: CurrentTenant, db: Db, queue: TaskQueue) -> TaskOut:
     task = await _get_task(db, tenant.id, task_id, lock=True)
+    event: Event | None = None
     if task.status == TaskStatus.PENDING:
-        await change_status(db, task, TaskStatus.CANCELLED)
+        event = await change_status(db, task, TaskStatus.CANCELLED)
     elif task.status == TaskStatus.RUNNING:
         try:
             await queue.set(cancel_key(task.id), "1", ex=CANCEL_TTL)
@@ -161,6 +163,8 @@ async def cancel_task(task_id: UUID, tenant: CurrentTenant, db: Db, queue: TaskQ
     elif task.status != TaskStatus.CANCELLED:
         raise HTTPException(409, "Task cannot be cancelled in its current state")
     await db.commit()
+    if event is not None:
+        await publish_event(queue, event)
     return TaskOut.model_validate(task)
 
 
@@ -175,7 +179,8 @@ async def retry_task(task_id: UUID, tenant: CurrentTenant, db: Db, queue: TaskQu
     except RedisError as exc:
         raise HTTPException(503, "Could not clear prior cancellation") from exc
     task.attempts += 1
-    await change_status(db, task, TaskStatus.PENDING, reason="retry")
+    event = await change_status(db, task, TaskStatus.PENDING, reason="retry")
     await db.commit()
+    await publish_event(queue, event)
     await _submit(queue, task)
     return TaskOut.model_validate(task)

@@ -4,17 +4,21 @@ import json
 from typing import Any, ClassVar
 
 from arq import cron
-from arq.connections import RedisSettings
+from arq.connections import ArqRedis, RedisSettings
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..config import get_settings
 from ..core.logging import configure_logging
 from ..db import dispose_all, get_sessionmaker, init_engine
-from ..queue import JOB_TIMEOUT, serialize_job
+from ..queue import JOB_TIMEOUT, publish_event, serialize_job
 from .tasks import enqueue_pending_tasks, recover_stale_tasks, run_agent_task
 
 
 async def reconcile_tasks(ctx: dict[str, Any]) -> None:
-    await recover_stale_tasks(ctx["db"])
+    maker: async_sessionmaker[AsyncSession] = ctx["db"]
+    queue: ArqRedis = ctx["redis"]
+    for event in await recover_stale_tasks(maker):
+        await publish_event(queue, event)
     await enqueue_pending_tasks(ctx)
 
 

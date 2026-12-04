@@ -21,7 +21,7 @@ async def append_event(
 
 async def change_status(
     db: AsyncSession, task: Task, status: TaskStatus, *, reason: str | None = None
-) -> None:
+) -> Event:
     now = datetime.now(UTC)
     task.status = status
     if status == TaskStatus.PENDING:
@@ -34,4 +34,4 @@ async def change_status(
     payload: dict[str, Any] = {"status": status.value, "attempts": task.attempts}
     if reason is not None:
         payload["reason"] = reason
-    await append_event(db, task, "status_changed", payload)
+    return await append_event(db, task, "status_changed", payload)
