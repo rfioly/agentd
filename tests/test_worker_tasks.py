@@ -206,3 +206,33 @@ async def test_recovery_redelivers_a_crashed_task_with_an_arq_lease(worker_db, r
     succeeded, _ = await read_task(worker_db, task.id)
     assert succeeded.status == TaskStatus.SUCCEEDED
     assert succeeded.attempts == 1
+
+
+@pytest.mark.parametrize(
+    "status", [TaskStatus.SUCCEEDED, TaskStatus.CANCELLED, TaskStatus.FAILED, TaskStatus.TIMEOUT]
+)
+async def test_worker_ignores_duplicate_delivery_of_terminal_task(worker_db, redis, status):
+    class UnexpectedLLM:
+        async def chat(self, messages, tools=None):
+            pytest.fail("terminal tasks must not be executed")
+
+    task = await add_task(worker_db, status=status)
+    _, before = await read_task(worker_db, task.id)
+    await run_agent_task(
+        {"db": worker_db, "redis": redis, "llm": UnexpectedLLM(), "job_id": f"{task.id}:1"},
+        str(task.id),
+    )
+    result, events = await read_task(worker_db, task.id)
+    assert result.status == status
+    assert len(events) == len(before)
+
+
+@pytest.mark.parametrize("suffix", ["", ":recovery:2"])
+async def test_worker_ignores_deliveries_from_older_attempt(worker_db, redis, suffix):
+    task = await add_task(worker_db, attempts=2)
+    await run_agent_task(
+        {"db": worker_db, "redis": redis, "job_id": f"{task.id}:1{suffix}"}, str(task.id)
+    )
+    result, events = await read_task(worker_db, task.id)
+    assert result.status == TaskStatus.PENDING
+    assert not events

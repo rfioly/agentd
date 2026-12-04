@@ -115,6 +115,7 @@ async def _claim(
 ) -> Task | None:
     async with maker.begin() as db:
         task = await db.scalar(select(Task).where(Task.id == task_id).with_for_update())
+        # An already claimed or terminal task must never be executed by a redelivery.
         if task is None or task.status != TaskStatus.PENDING:
             return None
         if arq_id is not None and arq_id != job_id(task.id, task.attempts):
