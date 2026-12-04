@@ -6,20 +6,30 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from time import perf_counter
 
-from fastapi import FastAPI, Request
+import structlog
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
+from starlette.middleware.base import RequestResponseEndpoint
 
-from .api import ops, tasks
+from .api import metrics_route, ops, tasks
 from .config import Settings, get_settings
 from .core.logging import configure_logging, get_logger
+from .core.metrics import http_request_duration, http_requests_total, slow_queries_api
+from .core.slow_query import install_slow_query_logging
 from .core.trace import clear_trace_id, ensure_trace_id, set_trace_id
 from .db import dispose_all, init_engine, init_redis
 from .queue import create_task_queue
 
 log = get_logger(__name__)
+_TRACE_ID = re.compile(r"[0-9a-fA-F]{32}")
+_HTTP_METHODS = frozenset(
+    {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE"}
+)
 
 
 @asynccontextmanager
@@ -33,7 +43,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings: Settings = app.state.settings
     configure_logging(settings.log_level, json_output=True)
 
-    init_engine(settings)
+    engine = init_engine(settings)
+    install_slow_query_logging(engine, slow_queries_api, settings.slow_query_ms)
     init_redis(settings)
     queue = create_task_queue(settings)
     app.state.task_queue = queue
@@ -64,16 +75,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = cfg
 
     @app.middleware("http")
-    async def trace_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+    async def trace_middleware(request: Request, call_next: RequestResponseEndpoint) -> Response:
         """给每个请求绑定 trace_id，回写进响应头。"""
         incoming = request.headers.get("X-Trace-Id")
-        if incoming:
+        if incoming and _TRACE_ID.fullmatch(incoming):
             set_trace_id(incoming)
         trace_id = ensure_trace_id()
         request.state.trace_id = trace_id
-
-        # 让 structlog 的每条日志自动带上 trace_id
-        import structlog
 
         structlog.contextvars.clear_contextvars()
         structlog.contextvars.bind_contextvars(trace_id=trace_id)
@@ -82,7 +90,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             response = await call_next(request)
         except Exception:
             log.exception("unhandled_error", path=request.url.path)
-            return JSONResponse(
+            response = JSONResponse(
                 status_code=500,
                 content={"detail": "internal error", "trace_id": trace_id},
             )
@@ -93,7 +101,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response.headers["X-Trace-Id"] = trace_id
         return response
 
+    @app.middleware("http")
+    async def metrics_middleware(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        started = perf_counter()
+        response = await call_next(request)
+        route = getattr(request.scope.get("route"), "path", "unmatched")
+        method = request.method if request.method in _HTTP_METHODS else "OTHER"
+        elapsed = perf_counter() - started
+        http_requests_total.labels(
+            method=method, route=route, status=str(response.status_code)
+        ).inc()
+        http_request_duration.labels(method=method, route=route).observe(elapsed)
+        return response
+
     app.include_router(ops.router)
+    app.include_router(metrics_route.router)
     app.include_router(tasks.router)
     return app
 

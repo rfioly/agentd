@@ -15,7 +15,7 @@ help:
 	@echo "clean      删除 __pycache__ / .pytest_cache / .mypy_cache / .ruff_cache"
 
 dev:
-	.venv/bin/uvicorn agentd.main:app --reload --host $${API_HOST:-0.0.0.0} --port $${API_PORT:-8000}
+	.venv/bin/uvicorn agentd.main:app --reload --host $${API_HOST:-127.0.0.1} --port $${API_PORT:-8000}
 
 test:
 	.venv/bin/pytest -q
@@ -34,7 +34,7 @@ migrate:
 	.venv/bin/alembic upgrade head
 
 up:
-	docker compose up -d
+	docker compose up -d postgres redis
 
 down:
 	docker compose down

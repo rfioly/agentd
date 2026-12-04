@@ -13,7 +13,7 @@ from sqlalchemy import select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.logging import get_logger
-from ..core.trace import new_trace_id
+from ..core.trace import ensure_trace_id
 from ..deps import CurrentTenant, Db, TaskQueue
 from ..models import Event, Task, TaskStatus, ToolCall
 from ..queue import CANCEL_TTL, cancel_key, enqueue_task, publish_event
@@ -84,7 +84,7 @@ async def create_task(
     task = Task(
         tenant_id=tenant.id,
         input=body.input,
-        trace_id=new_trace_id(),
+        trace_id=ensure_trace_id(),
         created_at=accepted_at,
     )
     db.add(task)

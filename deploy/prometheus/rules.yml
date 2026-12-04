@@ -1,0 +1,38 @@
+groups:
+  - name: agentd
+    rules:
+      - alert: AgentQueueBacklog
+        expr: agent_queue_depth{state="ready"} > 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "ARQ 就绪队列积压 {{ $value }} 个作业"
+
+      - alert: AgentTaskFailureRate
+        expr: |
+          sum(rate(agent_tasks_total{status="failed"}[5m]))
+            / clamp_min(sum(rate(agent_tasks_total[5m])), 0.001) > 0.2
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "任务失败率超过 20%"
+
+      - alert: AgentMetricsCollectorBroken
+        expr: increase(agent_metrics_collector_errors_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.collector }} 采集失败，实时值可能已过期"
+
+      - alert: AgentNoSlotsHeldForLong
+        expr: |
+          (agent_queue_depth{state="ready"} > 0)
+            and on(job, instance) (agent_worker_active_tasks == 0)
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "有就绪作业但没有 worker 持有执行名额"

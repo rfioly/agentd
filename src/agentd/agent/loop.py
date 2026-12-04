@@ -10,18 +10,38 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Awaitable, Callable
+from time import monotonic
 from typing import Any
 
 import jsonschema
 import structlog
 
+from ..core.metrics import llm_calls_total, llm_duration, tool_calls_total, tool_duration
 from ..tools.base import ToolContext, ToolResult
 from .context import trim_messages
 from .llm import LLM, LLMResponse, Message, ToolCall
 from .registry import ToolRegistry
 
 log = structlog.get_logger(__name__)
+
+_MAX_UNKNOWN_TOOL_LABELS = 32
+_TOOL_LABEL_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_unknown_tool_labels: set[str] = set()
+
+
+def _unknown_tool_label(name: str) -> str:
+    # Tool names from model output cannot create an unbounded series of label values.
+    if _TOOL_LABEL_PATTERN.fullmatch(name) is None:
+        return "unknown"
+    if name in _unknown_tool_labels:
+        return name
+    if len(_unknown_tool_labels) < _MAX_UNKNOWN_TOOL_LABELS:
+        _unknown_tool_labels.add(name)
+        return name
+    return "unknown"
+
 
 EmitFn = Callable[[str, dict[str, Any]], Awaitable[None]]
 """事件回调。服务层用它持久化事件与工具结果。"""
@@ -103,7 +123,16 @@ async def run_agent(
 
     for turn in range(max_turns):
         await emit_fn("turn_start", {"turn": turn})
-        response: LLMResponse = await llm.chat(trim_messages(messages), schemas)
+        prompt = trim_messages(messages)
+        llm_started = monotonic()
+        try:
+            response: LLMResponse = await llm.chat(prompt, schemas)
+        except Exception:
+            llm_calls_total.labels(outcome="error").inc()
+            llm_duration.labels(outcome="error").observe(monotonic() - llm_started)
+            raise
+        llm_calls_total.labels(outcome="ok").inc()
+        llm_duration.labels(outcome="ok").observe(monotonic() - llm_started)
 
         if not response.wants_tools:
             # 没有工具调用 = 模型认为可以收尾了
@@ -133,14 +162,29 @@ async def _execute_call(
 ) -> Message:
     """执行单个工具调用，永远返回一条 tool 消息，不抛异常。"""
     await emit("tool_call", {"id": call.id, "name": call.name, "args": call.arguments})
+    started = monotonic()
+    tool = registry.get(call.name)
+    metric_label = tool.name if tool is not None else _unknown_tool_label(call.name)
+
+    def record(outcome: str) -> None:
+        elapsed = monotonic() - started
+        tool_calls_total.labels(tool=metric_label, status=outcome).inc()
+        tool_duration.labels(tool=metric_label).observe(elapsed)
+        log.info(
+            "tool_finished",
+            tool=call.name,
+            trace_id=ctx.trace_id,
+            outcome=outcome,
+            duration_ms=round(elapsed * 1000, 2),
+        )
 
     async def error_message(reason: str, message: str) -> Message:
+        record(reason)
         await emit(
             "tool_error", {"id": call.id, "name": call.name, "reason": reason, "error": message}
         )
         return Message(role="tool", content=message, tool_call_id=call.id)
 
-    tool = registry.get(call.name)
     if tool is None:
         available = ", ".join(t.name for t in registry.all())
         return await error_message(
@@ -167,6 +211,13 @@ async def _execute_call(
             "exception", f"错误：工具 {call.name} 抛出异常 {type(exc).__name__}: {exc}"
         )
 
+    if result.ok:
+        outcome = "ok"
+    elif isinstance(result.data, dict) and result.data.get("timed_out") is True:
+        outcome = "timeout"
+    else:
+        outcome = "error"
+    record(outcome)
     await emit(
         "tool_result",
         {

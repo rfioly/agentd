@@ -18,9 +18,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..agent.llm import LLM
 from ..agent.loop import run_agent
-from ..api.limits import quota_rejections
 from ..core.constants import HEARTBEAT_INTERVAL, STALE_AFTER
 from ..core.logging import get_logger
+from ..core.metrics import quota_rejections_worker, task_duration, tasks_total
 from ..core.trace import clear_trace_id, set_trace_id
 from ..models import Event, Task, TaskStatus
 from ..queue import JOB_TIMEOUT, enqueue_task, is_cancel_requested, job_id, publish_event
@@ -39,6 +39,9 @@ log = get_logger(__name__)
 RECOVERY_DELIVERY = ":recovery:"
 DEFER_DELIVERY = ":defer:"
 DEFER_SECONDS = 5
+_TERMINAL = frozenset(
+    {TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.TIMEOUT}
+)
 
 
 class ClaimOutcome(StrEnum):
@@ -188,7 +191,7 @@ async def _claim(
         else:
             claimed_at = await acquire_execution_slot(db, task)
             if claimed_at is None:
-                quota_rejections.labels(reason="concurrent").inc()
+                quota_rejections_worker.labels(reason="concurrent").inc()
                 return ClaimOutcome.DEFER, None
             event = await change_status(db, task, TaskStatus.RUNNING, now=claimed_at)
             outcome = ClaimOutcome.RUN
@@ -208,9 +211,10 @@ async def _finish(
 ) -> None:
     async with maker.begin() as db:
         current = await _own_run(db, task)
-        if task.started_at is None:
+        started_at = task.started_at
+        if started_at is None:
             return
-        await release_slot(db, task.id, task.attempts, started_at=task.started_at)
+        await release_slot(db, task.id, task.attempts, started_at=started_at)
         if current is None:
             return
         # Serialize this final check against the API's cancel endpoint.
@@ -219,6 +223,17 @@ async def _finish(
         current.output = output
         current.error = error
         event = await change_status(db, current, status, reason=reason)
+        finished_at = current.finished_at
+    if status in _TERMINAL:
+        tasks_total.labels(status=status.value).inc()
+        if finished_at is not None:
+            # SQLite test sessions may load an otherwise UTC timestamp without its offset.
+            started_at = (
+                started_at if started_at.tzinfo is not None else started_at.replace(tzinfo=UTC)
+            )
+            task_duration.labels(status=status.value).observe(
+                max((finished_at - started_at).total_seconds(), 0.0)
+            )
     await publish_event(queue, event)
 
 

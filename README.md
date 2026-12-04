@@ -6,7 +6,7 @@
 
 ```bash
 cp .env.example .env
-make up          # docker compose up -d：Postgres + Redis
+make up          # 启动 PostgreSQL 与 Redis
 make dev         # uvicorn --reload，http://localhost:8000
 ```
 
@@ -50,6 +50,97 @@ HTTP 429 和 `Retry-After`。每次接受的创建请求计入日额度，原任
 worker 认领时才占用并发名额。并发已满时任务保持 `pending`，并延迟重新投递。
 名额随心跳续期，正常结束、取消或心跳过期后释放。
 
+## 可观测性
+
+### 启动与验证
+
+在原生 Linux Docker 或 WSL2 中，先启动 API 和 worker，分别监听
+`127.0.0.1:8000` 和 `127.0.0.1:9102`。然后执行以下命令。
+
+```bash
+docker compose up -d prometheus grafana
+curl -fsS http://127.0.0.1:9090/-/ready
+curl -fsS http://127.0.0.1:3000/api/health
+curl -fsS http://127.0.0.1:9090/api/v1/targets | python3 -c \
+  'import json, sys; print([(t["labels"]["job"], t["health"]) for t in json.load(sys.stdin)["data"]["activeTargets"]])'
+curl -fsS http://127.0.0.1:8000/metrics
+curl -fsS http://127.0.0.1:9102/metrics
+```
+
+Prometheus 每 10 秒采集一次，保留 7 天。两个 target 应为 `agentd-api` 和
+`agentd-worker`，状态均为 `up`。Grafana 在
+[本机看板](http://127.0.0.1:3000/d/agentd/agentd) 自动加载 10 个中文面板，
+数据源 UID 固定为 `prometheus`。用 `job` 切换进程，默认显示全部。
+
+`WORKER_METRICS_PORT` 可调整 worker 端口，设为 0 时停用该端点。
+`WORKER_METRICS_HOST` 默认是 `127.0.0.1`。修改
+`API_PORT` 或 worker 端口后，将 Prometheus 中对应的 target 一并改为实际端口。
+`METRICS_BUDGET` 控制实时采集的单项超时秒数，`SLOW_QUERY_MS` 控制慢 SQL 阈值。
+
+本地 Compose 用 host 网络，让 Prometheus 直接访问宿主的 loopback，Grafana 也能
+访问同一网络里的 `127.0.0.1:9090`。两个监控服务都只绑定 loopback。
+在 bridge 网络中，`extra_hosts: ["host.docker.internal:host-gateway"]` 解析到宿主桥接
+地址，无法访问只绑定 `127.0.0.1` 的宿主进程。如果服务都容器化，使用专用监控网络的
+服务名作为 targets，并用 `http://prometheus:9090` 作 Grafana 数据源。若仍从宿主采集，
+需在桥接地址上配置仅监控网络可访问的监听或代理。两端 `/metrics` 均无鉴权，生产环境
+必须通过网络策略限制到监控网段。Grafana 的匿名 Viewer 配置用于本地演示。
+
+本地手动启动时，若 Redis 中断导致 ARQ 退出，恢复 Redis 后重新启动 worker。
+常驻部署使用服务管理器恢复退出的 worker。
+
+### 指标口径
+
+- `agent_tasks_total` 统计由 `running` 提交为终态的执行尝试，每次重试的终态各计一次。
+  直接取消 `pending` 或恢复到 `pending` 的任务没有这次终态观察。任务时延从认领到终态，
+  直方图覆盖 300 秒的任务上限。
+- 工具计数按工具和结果记录，工具耗时和 HTTP 时延均按秒分桶。HTTP 用路由模板聚合，
+  看板的 HTTP P95 按路由聚合且过滤 `/metrics`。沙箱启动次数记录启动阶段的结果。
+- 队列按 ARQ 有序集合的作业到期时间分为 `ready` 和 `delayed`，活跃名额按数据库的
+  有效执行租约计数。采集失败会增加 `agent_metrics_collector_errors_total`，保留上次
+  成功的观察值，`/metrics` 仍返回 200。
+- 配额计数在两个进程各自写入，跨进程看板按原因聚合。慢查询按净化后的语句形状
+  分组。指标标签不带请求 ID、任务 ID、租户 ID、Bearer key、SQL 绑定参数或任务内容。
+- LLM 记录调用次数、结果和耗时。当前 `LocalLLM` 不返回 usage，因此不统计 token。
+
+API 与 worker 各有一个进程内 registry，指标在模块级注册。两边是独立部署的进程，
+所以各自被抓取。共享目录模式会耦合两边的启动和清理，还要求在注册指标前建好
+`PROMETHEUS_MULTIPROC_DIR`。`MultiProcessCollector` 属于
+`prometheus_client.multiprocess`。本阶段使用 Prometheus 文本格式，
+exemplar 需要 OpenMetrics 输出以及从 Grafana 到 trace 查询的额外连接，当前通过
+trace ID 关联日志与容器。不部署 OpenTelemetry 或 Jaeger，时间序列保存在 Prometheus。
+
+### 通过 Trace ID 定位工具执行
+
+提交时取响应头 `X-Trace-Id`，任务 JSON 和数据库任务行使用同一标识。
+以下命令从终端读 key，经标准输入传给 curl。
+
+```bash
+HEADERS=$(mktemp)
+read -rsp 'API key: ' KEY
+printf '\n'
+printf 'Authorization: Bearer %s\n' "$KEY" | curl -fsS -D "$HEADERS" -X POST \
+  -H @- -H 'Content-Type: application/json' \
+  -d '{"input":"列出当前目录的文件"}' http://127.0.0.1:8000/v1/tasks
+unset KEY
+TRACE=$(awk 'tolower($1) == "x-trace-id:" {gsub(/\r/,"",$2); print $2}' "$HEADERS")
+rm -f "$HEADERS"
+printf '\ntrace=%s\n' "$TRACE"
+
+docker compose exec -T postgres psql -U agentd -d agentd -v trace="$TRACE" <<'SQL'
+SELECT id, status, trace_id FROM tasks WHERE trace_id = :'trace';
+SQL
+
+docker ps --filter "label=agentd.trace_id=$TRACE" --format '{{.ID}} {{.Status}}'
+docker events --since 5m --until "$(date --iso-8601=seconds)" \
+  --filter type=container --filter "label=agentd.trace_id=$TRACE" \
+  --format '{{.Action}} {{.ID}}'
+journalctl -u agentd-worker --no-pager | grep -F -- "$TRACE"
+```
+
+容器运行时可按 ID 执行 `docker logs`。短任务容器结束即删除，此时 Docker 的近期事件
+仍可按标签关联。当 worker 直接在终端启动时，对其标准输出日志执行相同的过滤。
+按查到的任务 ID 请求任务详情或事件列表，可以继续查看持久化的工具记录。
+
 ## 命令
 
 ```bash
@@ -82,6 +173,6 @@ make logs        # 看容器日志
 - [x] 阶段 4 · Docker 沙箱执行
 - [x] 阶段 4.5 · 工作区磁盘配额
 - [x] 阶段 5 · 多租户与配额
-- [ ] 阶段 6 · 可观测性
+- [x] 阶段 6 · 可观测性
 - [ ] 阶段 7 · Vue 3 + TypeScript 控制台
 - [ ] 阶段 8 · 压测、文档、演示

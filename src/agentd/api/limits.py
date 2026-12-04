@@ -7,21 +7,16 @@ from time import time
 
 from arq.connections import ArqRedis
 from fastapi import HTTPException
-from prometheus_client import Counter
 from redis.exceptions import RedisError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..core.logging import get_logger
+from ..core.metrics import quota_rejections_api as quota_rejections
 from ..models import Task, Tenant
 from ..queue import REDIS_BUDGET
 
 log = get_logger(__name__)
-quota_rejections = Counter(
-    "agent_quota_rejections_total",
-    "Rejected task submissions and deferred claims",
-    ["reason"],
-)
 
 
 async def enforce_rate_limit(queue: ArqRedis, tenant: Tenant) -> None:

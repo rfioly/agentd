@@ -35,7 +35,7 @@ class Settings(BaseSettings):
         default="dev-only-salt-change-me",
         description="API key 哈希用的盐，线上必须覆盖",
     )
-    api_host: str = Field(default="0.0.0.0")
+    api_host: str = Field(default="127.0.0.1")
     api_port: int = Field(default=8000)
 
     # --- 工作区磁盘配额 ---
@@ -43,6 +43,12 @@ class Settings(BaseSettings):
     workspace_disk_mb: int = Field(default=64, ge=1)
     workspace_inode_limit: int = Field(default=4096, ge=1)
     require_workspace_quota: bool = False
+
+    # --- 可观测性 ---
+    metrics_budget: float = Field(default=1.0, gt=0)
+    worker_metrics_port: int = Field(default=9102, ge=0, le=65535)
+    worker_metrics_host: str = Field(default="127.0.0.1", min_length=1)
+    slow_query_ms: int = Field(default=100, ge=1)
 
     # --- 超时（秒）---
     readyz_timeout: float = Field(default=2.0, description="/readyz 探测 DB/Redis 的超时")

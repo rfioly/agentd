@@ -26,6 +26,7 @@ from requests.exceptions import ReadTimeout, RequestException
 from urllib3.exceptions import ReadTimeoutError
 
 from ..core.logging import get_logger
+from ..core.metrics import sandbox_starts_total
 from .limits import SandboxLimits
 from .watchdog import DiskWatchdog
 
@@ -193,14 +194,18 @@ class DockerSandbox:
             self.LABEL_WORKER: self._worker_id,
             self.LABEL_TIMEOUT: str(limits.timeout_s),
         }
+        connected = False
         try:
             with self._connection() as client:
+                connected = True
                 return self._execute(
                     client, command, root, container_cwd, limits, labels, cancelled, quota_enforced
                 )
         except ImageNotFound as exc:
             raise SandboxUnavailable(f"Sandbox image {self.IMAGE} is unavailable") from exc
         except (DockerException, RequestException, ReadTimeoutError) as exc:
+            if not connected:
+                sandbox_starts_total.labels(outcome="failed").inc()
             raise SandboxUnavailable(f"Docker sandbox request failed: {exc}") from exc
 
     def _execute(
@@ -221,6 +226,7 @@ class DockerSandbox:
         watchdog = DiskWatchdog(root, limits.disk_mb)
         fsize_bytes = limits.disk_mb * 1024 * 1024
         container = None
+        did_start = False
         try:
             # Keep the container handle if start fails. Unlike containers.run(),
             # create() uses the local image and does not pull when it is missing.
@@ -251,6 +257,14 @@ class DockerSandbox:
             if cancelled.is_set():
                 raise _RunCancelled
             container.start()
+            did_start = True
+            sandbox_starts_total.labels(outcome="started").inc()
+            log.info(
+                "sandbox_started",
+                container_id=container.id,
+                task_id=labels[self.LABEL_TASK],
+                trace_id=labels[self.LABEL_TRACE],
+            )
             exit_code = self._wait(container, limits.timeout_s, cancelled, watchdog)
             timed_out = exit_code is None and not watchdog.exceeded
             if exit_code is None:
@@ -266,6 +280,11 @@ class DockerSandbox:
             stdout, stdout_cut = self._capture(container, stdout=True)
             stderr, stderr_cut = self._capture(container, stdout=False)
             watchdog.sample(final=True)
+        except (DockerException, RequestException, ReadTimeoutError) as exc:
+            if not did_start:
+                outcome = "unavailable" if isinstance(exc, ImageNotFound) else "failed"
+                sandbox_starts_total.labels(outcome=outcome).inc()
+            raise
         finally:
             with suppress(NotFound):
                 if container is None:

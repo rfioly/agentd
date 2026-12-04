@@ -2,14 +2,19 @@
 
 import asyncio
 import json
+from threading import Thread
 from typing import Any, ClassVar
+from wsgiref.simple_server import WSGIServer
 
 from arq import cron
 from arq.connections import ArqRedis, RedisSettings
+from prometheus_client import start_http_server
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..config import get_settings
 from ..core.logging import configure_logging, get_logger
+from ..core.metrics import WORKER_REGISTRY, slow_queries_worker
+from ..core.slow_query import install_slow_query_logging
 from ..db import dispose_all, get_sessionmaker, init_engine
 from ..queue import JOB_TIMEOUT, publish_event, serialize_job
 from ..sandbox.docker_sandbox import DockerSandbox, SandboxUnavailable
@@ -36,7 +41,8 @@ async def reconcile_tasks(ctx: dict[str, Any]) -> None:
 async def startup(ctx: dict[str, Any]) -> None:
     settings = get_settings()
     configure_logging(settings.log_level, json_output=True)
-    init_engine(settings)
+    engine = init_engine(settings)
+    install_slow_query_logging(engine, slow_queries_worker, settings.slow_query_ms)
     maker = get_sessionmaker()
     ctx["db"] = maker
     ctx["workspace_manager"] = WorkspaceQuotaManager(
@@ -56,10 +62,34 @@ async def startup(ctx: dict[str, Any]) -> None:
     else:
         log.info("sandbox_orphan_cleanup", removed=removed)
     await reconcile_tasks(ctx)
+    if settings.worker_metrics_port and "metrics_server" not in ctx:
+        ctx["metrics_server"] = start_http_server(
+            settings.worker_metrics_port,
+            addr=settings.worker_metrics_host,
+            registry=WORKER_REGISTRY,
+        )
+        log.info(
+            "worker_metrics_server",
+            host=settings.worker_metrics_host,
+            port=settings.worker_metrics_port,
+        )
+
+
+def _stop_metrics_server(server: WSGIServer, thread: Thread) -> None:
+    try:
+        server.shutdown()
+    finally:
+        server.server_close()
+        thread.join()
 
 
 async def shutdown(ctx: dict[str, Any]) -> None:
-    await dispose_all()
+    exporter: tuple[WSGIServer, Thread] | None = ctx.pop("metrics_server", None)
+    try:
+        if exporter is not None:
+            await asyncio.to_thread(_stop_metrics_server, *exporter)
+    finally:
+        await dispose_all()
 
 
 class WorkerSettings:

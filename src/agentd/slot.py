@@ -43,6 +43,13 @@ async def count_live_slots(
     return int(await db.scalar(query) or 0)
 
 
+async def count_all_live_slots(db: AsyncSession, *, cutoff: datetime | None = None) -> int:
+    """Count active slots across tenants in a single query."""
+    cutoff = cutoff if cutoff is not None else datetime.now(UTC) - STALE_AFTER
+    query = select(func.count(TaskSlot.task_id)).where(_live_condition(cutoff))
+    return int(await db.scalar(query) or 0)
+
+
 async def try_acquire_slot(
     db: AsyncSession,
     task: Task,
