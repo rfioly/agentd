@@ -16,6 +16,15 @@
 | 7 控制台与 SSE | [acceptance/stage7.md](acceptance/stage7.md) | 136 passed；10 条已结束任务的并发回放后 `pg_stat_activity` 为 6 个连接；`Last-Event-ID: 5` 只回 6–9 |
 | 8 压测与文档 | [LOADTEST.md](LOADTEST.md) | 140 passed；准入层 88.3/s（500 请求 @ 50 并发，p50 549ms）；端到端 8.37/s（`max_jobs=32`）；单容器 264ms 中位；`kill -9` 后 7 个 running 任务全部恢復，终态数 4361+7=4368 |
 
+## v1.0.0 发布准备验收（2026-12-07）
+
+| 项 | 实测结果 |
+|---|---|
+| 静态检查 | `ruff check src tests scripts migrations` 0 错误；`ruff format --check src tests` 70 files formatted；`mypy`（strict）48 source files 0 错误 |
+| 迁移校验 | `alembic check` 输出 `No new upgrade operations detected.`（无表结构漂移） |
+| 回归测试 | `pytest -q` 173 passed, 6 skipped（含新增 3 份测试文件：OpenAI 客户端与 token 预算/畸形参数回灌、http_get SSRF/302/流式截断、trace2eval 确定性导出） |
+| 跨仓联测 | `export_tasks_to_jsonl` 导出 3 条终态任务（1 成功 / 1 失败重试 / 1 超时），直接送入真实 `trace2eval build` 解析通过并自动生成 2 条回归用例（`case-001` score 8.5、`case-002` score 7.0） |
+
 ## v0.9.1 发布复核
 
 | 检查 | 本地结果 |
@@ -81,6 +90,6 @@
 
 - **没有压测多机部署。** 所有数字都是单机 loopback，8.37/s 是测试过的本机配置中的最高端到端吞吐。
 - **没有长稳测试。** 没有 24 小时曲线，内存增长未知。
-- **没有真实模型。** `worker/local_llm.py` 是脚本化桩，指标记录的是执行桩的耗时，真实模型延迟和 token 用量待接入模型后测量。
+- **真实云端模型延迟未入历史压测。** `v1.0.0` 已实现 OpenAI 兼容客户端（`openai_llm.py`）、token 指标/预算与畸形参数回灌并通过 `MockTransport` 单测；历史压测与默认 CI 仍走 `LocalLLM` 桩，真实云端延迟需配线上 key 后实测。
 - **没有 TLS、没有反向代理、没有登录页、没有计费。**
 - **没有录像。** 演示脚本 `scripts/demo.sh` 可复现，但没有存成视频文件。

@@ -253,6 +253,8 @@ async def run_agent_task(ctx: dict[str, Any], task_id: str) -> None:
     if task is None:
         return
     llm: LLM = ctx.get("llm") or LocalLLM()
+    max_turns: int = ctx.get("llm_max_turns", 12)
+    max_task_tokens: int | None = ctx.get("llm_max_task_tokens")
     sandbox: DockerSandbox | None = ctx.get("sandbox")
     manager: WorkspaceQuotaManager | None = ctx.get("workspace_manager")
     workspace_disk_mb: int = ctx.get("workspace_disk_mb", SandboxLimits().disk_mb)
@@ -306,7 +308,15 @@ async def run_agent_task(ctx: dict[str, Any], task_id: str) -> None:
                             workspace.root,
                             {"workspace_quota": workspace, "workspace_disk_mb": workspace_disk_mb},
                         )
-                        output = await run_agent(task.input, tools, llm, tool_ctx, emit=emit)
+                        output = await run_agent(
+                            task.input,
+                            tools,
+                            llm,
+                            tool_ctx,
+                            max_turns=max_turns,
+                            max_total_tokens=max_task_tokens,
+                            emit=emit,
+                        )
             except Cancelled:
                 await _finish(maker, queue, task, TaskStatus.CANCELLED)
             except TimeoutError:

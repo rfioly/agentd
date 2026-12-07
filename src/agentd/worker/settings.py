@@ -11,6 +11,7 @@ from arq.connections import ArqRedis, RedisSettings
 from prometheus_client import start_http_server
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ..agent.openai_llm import OpenAICompatibleLLM
 from ..config import get_settings
 from ..core.logging import configure_logging, get_logger
 from ..core.metrics import WORKER_REGISTRY, slow_queries_worker
@@ -20,6 +21,7 @@ from ..queue import JOB_TIMEOUT, publish_event, serialize_job
 from ..sandbox.docker_sandbox import DockerSandbox, SandboxUnavailable
 from ..sandbox.quota import WorkspaceQuotaManager
 from ..tools.sandboxed import create_worker_sandbox
+from .llm_factory import build_worker_llm
 from .tasks import enqueue_pending_tasks, recover_stale_tasks, run_agent_task
 from .workspaces import reap_abandoned_workspaces
 
@@ -53,6 +55,10 @@ async def startup(ctx: dict[str, Any]) -> None:
     )
     ctx["workspace_disk_mb"] = settings.workspace_disk_mb
     ctx["require_workspace_quota"] = settings.require_workspace_quota
+    if "llm" not in ctx:
+        ctx["llm"] = build_worker_llm(settings)
+    ctx.setdefault("llm_max_turns", settings.llm_max_turns)
+    ctx.setdefault("llm_max_task_tokens", settings.llm_max_task_tokens)
     sandbox = create_worker_sandbox()
     ctx["sandbox"] = sandbox
     try:
@@ -85,9 +91,12 @@ def _stop_metrics_server(server: WSGIServer, thread: Thread) -> None:
 
 async def shutdown(ctx: dict[str, Any]) -> None:
     exporter: tuple[WSGIServer, Thread] | None = ctx.pop("metrics_server", None)
+    llm = ctx.pop("llm", None)
     try:
         if exporter is not None:
             await asyncio.to_thread(_stop_metrics_server, *exporter)
+        if isinstance(llm, OpenAICompatibleLLM):
+            await llm.aclose()
     finally:
         await dispose_all()
 

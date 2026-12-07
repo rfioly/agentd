@@ -3,6 +3,16 @@
 版本号跟着里程碑走，每个 tag 对应一次验收记录（见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)）。
 本文件只记「改了什么、为什么」，具体验收数字在验收记录里。
 
+## [1.0.0] - 2026-12-07 · 真实 LLM、SSRF 防护与 trace2eval 导出
+
+### 新增
+- `src/agentd/agent/openai_llm.py` 与 `src/agentd/worker/llm_factory.py`：OpenAI 兼容 Chat Completions 异步客户端，支持 `LLM_PROVIDER=local|openai` 切换、429/5xx 指数退避重试（尊重 `Retry-After`）、畸形工具参数 JSON 回灌自修、token 用量事件落库与 `agent_llm_tokens_total` 指标、以及 `LLM_MAX_TASK_TOKENS` 单任务预算上限。
+- `src/agentd/export_trace2eval.py` 与 `scripts/export_trace2eval.py`：把终态任务与事件流确定性导出为 `trace2eval` 标准 JSONL，打通“线上执行 → 失败轨迹导出 → 回归评测集”闭环。
+- `docs/ADR.md` 新增 ADR-009 与 ADR-010。
+
+### 修复
+- `src/agentd/tools/http_get.py`：修复宿主机 worker 侧 SSRF 与大响应 OOM 漏洞——新增异步 DNS + `ipaddress` 全网段公网校验（拦截 `127.0.0.2`、RFC1918 私网、CGNAT `100.64.0.0/10`、链路本地及 IPv4 映射 IPv6）、关闭自动跳转改为最多 3 跳逐跳复检、改用 `client.stream` 在 128 KiB 字节上限处立即断流。
+
 ## [0.9.1] - 2026-12-05 · 发布复核修复
 
 - SSE 在开始流式响应前释放鉴权查询的数据库连接，终态前补齐事件，Redis 订阅失效时回退到数据库轮询。

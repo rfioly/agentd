@@ -18,7 +18,13 @@ from typing import Any
 import jsonschema
 import structlog
 
-from ..core.metrics import llm_calls_total, llm_duration, tool_calls_total, tool_duration
+from ..core.metrics import (
+    llm_calls_total,
+    llm_duration,
+    llm_tokens_total,
+    tool_calls_total,
+    tool_duration,
+)
 from ..tools.base import ToolContext, ToolResult
 from .context import trim_messages
 from .llm import LLM, LLMResponse, Message, ToolCall
@@ -50,9 +56,12 @@ EmitFn = Callable[[str, dict[str, Any]], Awaitable[None]]
 class MaxTurnsExceeded(RuntimeError):
     """超过最大轮数仍未收敛。
 
-    这是唯一允许冒泡出循环的异常：它意味着任务本身失败了，上层需要把
-    任务标成 failed，而不是让模型继续瞎试。
+    属于循环终止异常：意味着任务本身失败了，上层需要把任务标成 failed。
     """
+
+
+class TokenBudgetExceeded(RuntimeError):
+    """单次任务累计 token 消耗超过上限。"""
 
 
 async def _noop_emit(event_type: str, payload: dict[str, Any]) -> None:
@@ -107,6 +116,7 @@ async def run_agent(
     *,
     system_prompt: str = "你是一个能调用工具的助手。需要外部信息时调用工具，不要编造。",
     max_turns: int = 12,
+    max_total_tokens: int | None = None,
     emit: EmitFn | None = None,
 ) -> str:
     """跑完一次 Agent 任务，返回最终文本。
@@ -120,6 +130,7 @@ async def run_agent(
         Message(role="user", content=task_input),
     ]
     schemas = registry.schemas()
+    cumulative_tokens = 0
 
     for turn in range(max_turns):
         await emit_fn("turn_start", {"turn": turn})
@@ -134,10 +145,38 @@ async def run_agent(
         llm_calls_total.labels(outcome="ok").inc()
         llm_duration.labels(outcome="ok").observe(monotonic() - llm_started)
 
+        usage_payload: dict[str, int] | None = None
+        if response.usage is not None:
+            if response.usage.prompt_tokens > 0:
+                llm_tokens_total.labels(direction="prompt").inc(response.usage.prompt_tokens)
+            if response.usage.completion_tokens > 0:
+                llm_tokens_total.labels(direction="completion").inc(
+                    response.usage.completion_tokens
+                )
+            turn_total = (
+                response.usage.total_tokens
+                if response.usage.total_tokens > 0
+                else response.usage.prompt_tokens + response.usage.completion_tokens
+            )
+            cumulative_tokens += turn_total
+            usage_payload = response.usage.to_dict()
+
+        if max_total_tokens is not None and cumulative_tokens > max_total_tokens:
+            end_payload: dict[str, Any] = {"turn": turn, "final": False, "budget_exceeded": True}
+            if usage_payload is not None:
+                end_payload["usage"] = usage_payload
+            await emit_fn("turn_end", end_payload)
+            raise TokenBudgetExceeded(
+                f"任务 token 用量 {cumulative_tokens} 超过上限 {max_total_tokens}"
+            )
+
         if not response.wants_tools:
             # 没有工具调用 = 模型认为可以收尾了
             final = response.content or ""
-            await emit_fn("turn_end", {"turn": turn, "final": True})
+            final_payload: dict[str, Any] = {"turn": turn, "final": True}
+            if usage_payload is not None:
+                final_payload["usage"] = usage_payload
+            await emit_fn("turn_end", final_payload)
             return final
 
         # 先把 assistant 的工具调用意图记进历史，否则下一轮模型看不到
@@ -149,7 +188,10 @@ async def run_agent(
         for call in response.tool_calls:
             messages.append(await _execute_call(call, registry, ctx, emit_fn))
 
-        await emit_fn("turn_end", {"turn": turn, "final": False})
+        step_payload: dict[str, Any] = {"turn": turn, "final": False}
+        if usage_payload is not None:
+            step_payload["usage"] = usage_payload
+        await emit_fn("turn_end", step_payload)
 
     raise MaxTurnsExceeded(f"超过最大轮数 {max_turns}，任务未收敛")
 
@@ -190,6 +232,9 @@ async def _execute_call(
         return await error_message(
             "unknown_tool", f"错误：未知工具 {call.name}，可用工具：{available}"
         )
+
+    if call.parse_error is not None:
+        return await error_message("bad_args", f"错误：参数 JSON 解析失败（{call.parse_error}）")
 
     validation_error = _validate(tool.parameters, call.arguments)
     if validation_error is not None:

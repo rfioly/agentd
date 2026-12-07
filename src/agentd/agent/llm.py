@@ -1,7 +1,7 @@
 """LLM 客户端抽象与消息类型。
 
-真实实现（阶段 2 之后接）走 OpenAI 兼容接口。这里只定义协议，让 Agent
-循环可以脱离网络单测——用一个脚本化的 FakeLLM 就能覆盖所有分支。
+定义协议与消息模型，让 Agent 循环可以脱离网络单测——既支持确定性 LocalLLM 桩，
+也支持 OpenAI 兼容真实模型客户端（见 openai_llm.py）。
 """
 
 from __future__ import annotations
@@ -11,12 +11,30 @@ from typing import Any, Protocol, runtime_checkable
 
 
 @dataclass(slots=True)
+class TokenUsage:
+    """单次 LLM 调用的 token 统计。"""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens,
+        }
+
+
+@dataclass(slots=True)
 class ToolCall:
     """模型请求调用一个工具。"""
 
     id: str
     name: str
     arguments: dict[str, Any]
+    raw_arguments: str | None = None
+    parse_error: str | None = None
 
 
 @dataclass(slots=True)
@@ -25,6 +43,7 @@ class LLMResponse:
 
     content: str | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
+    usage: TokenUsage | None = None
 
     @property
     def wants_tools(self) -> bool:
@@ -53,7 +72,9 @@ class Message:
                     "type": "function",
                     "function": {
                         "name": c.name,
-                        "arguments": _dumps(c.arguments),
+                        "arguments": (
+                            c.raw_arguments if c.raw_arguments is not None else _dumps(c.arguments)
+                        ),
                     },
                 }
                 for c in self.tool_calls

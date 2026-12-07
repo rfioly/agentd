@@ -55,6 +55,12 @@ llm_duration = Histogram(
     buckets=LLM_DURATION_BUCKETS,
     registry=WORKER_REGISTRY,
 )
+llm_tokens_total = Counter(
+    "agent_llm_tokens_total",
+    "LLM tokens consumed by direction",
+    ["direction"],
+    registry=WORKER_REGISTRY,
+)
 quota_rejections_worker = Counter(
     "agent_quota_rejections_total",
     "Rejected task submissions or deferred claims",

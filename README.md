@@ -109,6 +109,29 @@ Key 用 `Authorization: Bearer` 走自定义头，不塞进 URL。
 `web/src/api/sse.ts` 是手写的 `fetch` 流解析器，因为 `EventSource` 不支持自定义
 请求头。`TextDecoder` 必须开 `{stream: true}`，否则 chunk 边界切断中文会乱码。
 
+### 真实模型接入（OpenAI 兼容）
+
+默认 `LLM_PROVIDER=local` 使用确定性本地桩，方便零成本跑 CI 和压测。切到真实模型只需在 `.env` 配置：
+
+```bash
+LLM_PROVIDER=openai
+LLM_BASE_URL=https://api.deepseek.com/v1   # 或其他 OpenAI 兼容端点
+LLM_API_KEY=sk-...
+LLM_MODEL=deepseek-chat
+LLM_MAX_TASK_TOKENS=32000                  # 可选，防死循环烧 token
+```
+
+支持 429/5xx 退避重试、畸形工具参数 JSON 回灌模型自修，并把每轮 `prompt_tokens` / `completion_tokens` 记入 `turn_end` 事件与 `agent_llm_tokens_total` 指标。
+
+### 导出轨迹到 trace2eval
+
+把已完成的任务日志导出为 [trace2eval](https://github.com/rfioly/trace2eval) 标准 JSONL，自动标记 `failed`/`timeout` 为负反馈、`attempts > 1` 为重试，直接构建回归评测集：
+
+```bash
+.venv/bin/python scripts/export_trace2eval.py -o traces.jsonl
+trace2eval build traces.jsonl -o evalset/
+```
+
 ### 本地执行器限制
 
 `LocalLLM` 是确定性桩，只认三条指令：`列出当前目录的文件`、`列出当前目录文件`、

@@ -128,3 +128,36 @@ established 为 0。
 **代价**：压测数字里包含这个桩的成本，不代表真实模型延迟。所以压测报告把「API 准入层」
 和「端到端」分开报，端到端单列容器冷启动耗时（实测 251–289ms），让读者能把 Docker 的
 成本从这个服务的成本里剥离出去。
+
+---
+
+## ADR-009 OpenAI 兼容客户端与 LocalLLM 双轨并行
+
+**背景**：项目作为 Agent 执行平台，若完全没有真实模型客户端，无法验证真实工具调用的
+畸形 JSON 容错、上游 429/5xx 重试与 token 预算控制；但若把 CI 和压测绑死在外部 API，
+又会引入费用与抖动。
+
+**选择**：新增 `OpenAICompatibleLLM`（复用 `httpx`，兼容 OpenAI / DeepSeek / Ollama 等
+`/v1/chat/completions` 接口），由 `LLM_PROVIDER=local|openai` 切换；默认保持 `local` 供
+CI、离线测试与执行层基准压测使用。畸形 `tool_calls.arguments` 不抛异常中断任务，转成
+`parse_error` 按 `tool_error` 回灌给模型自修；token 用量进入 `turn_end` 事件与
+`agent_llm_tokens_total` 指标，并支持 `LLM_MAX_TASK_TOKENS` 硬上限。
+
+**代价**：不引入官方 `openai` SDK，只实现 Chat Completions 所需的非流式工具调用子集；
+若后续需要 token 级打字机流式输出，再在客户端层增量补 SSE 解析。
+
+---
+
+## ADR-010 `http_get` 宿主机 SSRF 与流式内存防护
+
+**背景**：阶段 4 把 `shell` 和 `python_exec` 关进了禁网 Docker 沙箱，但 `http_get` 仍跑在
+宿主机 worker 进程。初版仅用 6 条静态主机名黑名单，且开启 `follow_redirects=True` 并整包
+读取响应体——存在四类真实绕过：`127.0.0.2`/私网段/`100.64.0.0/10`（CGNAT）/IPv4 映射 IPv6、
+域名解析到内网 IP、302 跳转回环、以及大响应流打爆宿主机内存。
+
+**选择**：请求前异步解析 DNS 并用 `ipaddress` 校验全部解析 IP 必须为公网地址；关闭自动
+重定向，最多 3 跳且逐跳复检目标地址；改用 `client.stream` 按 128 KiB 字节上限提前中断
+连接。
+
+**代价**：DNS 预检与实际建连之间仍存在极短窗口（DNS 重绑定）；生产级多租户部署应在此
+基础上把 `http_get` 经由独立出口代理或隔离网络命名空间发出。

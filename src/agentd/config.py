@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -58,6 +59,19 @@ class Settings(BaseSettings):
     )
     stream_keepalive_s: float = Field(default=15.0, gt=0)
     stream_budget_s: float = Field(default=900.0, gt=0)
+
+    # --- LLM 客户端 ---
+    llm_provider: Literal["local", "openai"] = Field(
+        default="local",
+        description="LLM 实现：local（确定性桩）或 openai（OpenAI 兼容接口）",
+    )
+    llm_base_url: str = Field(default="https://api.openai.com/v1", min_length=1)
+    llm_api_key: str = Field(default="")
+    llm_model: str = Field(default="gpt-4o-mini", min_length=1)
+    llm_request_budget: float = Field(default=60.0, gt=0)
+    llm_max_retries: int = Field(default=2, ge=0, le=5)
+    llm_max_turns: int = Field(default=12, ge=1, le=50)
+    llm_max_task_tokens: int | None = Field(default=None, ge=1)
 
     # --- 超时（秒）---
     readyz_timeout: float = Field(default=2.0, description="/readyz 探测 DB/Redis 的超时")
