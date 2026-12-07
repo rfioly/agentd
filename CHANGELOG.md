@@ -3,6 +3,12 @@
 版本号跟着里程碑走，每个 tag 对应一次验收记录（见 [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)）。
 本文件只记「改了什么、为什么」，具体验收数字在验收记录里。
 
+## [1.0.1] - 2026-12-07 · 真实云端模型端到端验收
+
+### 验收补充
+- 在完整 PostgreSQL 16 + Redis 7 + Docker 沙箱环境下，通过 `LLM_PROVIDER=openai` 实连阿里云百炼 `qwen-plus`（`https://dashscope.aliyuncs.com/compatible-mode/v1`）跑通两条真实多步工具任务（`fs_write` + `python_exec` 6.64s / 2,039 tokens；`shell` + `fs_read` 2.49s / 1,508 tokens）。
+- 验证 Prometheus `agent_llm_tokens_total` / `agent_llm_calls_total` 指标与 `scripts/export_trace2eval.py` 导出 JSONL 中的 token 统计逐整数对齐，补记入 `docs/ACCEPTANCE.md`。
+
 ## [1.0.0] - 2026-12-07 · 真实 LLM、SSRF 防护与 trace2eval 导出
 
 ### 新增

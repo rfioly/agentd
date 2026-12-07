@@ -16,6 +16,18 @@
 | 7 控制台与 SSE | [acceptance/stage7.md](acceptance/stage7.md) | 136 passed；10 条已结束任务的并发回放后 `pg_stat_activity` 为 6 个连接；`Last-Event-ID: 5` 只回 6–9 |
 | 8 压测与文档 | [LOADTEST.md](LOADTEST.md) | 140 passed；准入层 88.3/s（500 请求 @ 50 并发，p50 549ms）；端到端 8.37/s（`max_jobs=32`）；单容器 264ms 中位；`kill -9` 后 7 个 running 任务全部恢復，终态数 4361+7=4368 |
 
+## v1.0.1 真实云端模型端到端验收（2026-12-07）
+
+配置 `LLM_PROVIDER=openai`、`LLM_MODEL=qwen-plus`、`LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1`、`LLM_MAX_TASK_TOKENS=16000`，在真实 PostgreSQL 16 + Redis 7 + Docker 沙箱环境下实跑两条多步工具任务：
+
+| 任务 | 工具链（实测耗时） | 执行耗时 (`latency_ms`) | 端到端墙钟 | Token 用量（prompt / completion / total） | 结果校验 |
+|---|---|---|---|---|---|
+| 1. 写 `calc.py` 算前 20 项斐波那契并执行 | `fs_write` (9ms) → `python_exec` 沙箱 (278ms) | 6,643.93 ms | 7,443 ms | 1,779 / 260 / 2,039 | 输出「第 20 项是 6765，总和是 17710」，精确 |
+| 2. 沙箱写 Python 版本再读回 | `shell` 沙箱 (245ms) → `fs_read` (7ms) | 2,493.68 ms | 2,769 ms | 1,441 / 67 / 1,508 | 输出容器真实版本 `Python 3.12.16` |
+
+- Worker `/metrics` 同步观测到 `agent_llm_calls_total{outcome="ok"} = 6.0`（含启动时自动恢复的 1 条残留待跑任务 2 轮 + 上述 2 条任务各 2 轮）、`agent_llm_duration_seconds_sum = 10.77s`、`agent_llm_tokens_total{direction="prompt"} = 4618`、`completion = 383`，与数据库事件落库逐整数一致。
+- `scripts/export_trace2eval.py --tenant-id ...` 导出 2 条含真实 `tokens` 与 `latency_ms` 的 `trace2eval` 标准 JSONL。
+
 ## v1.0.0 发布准备验收（2026-12-07）
 
 | 项 | 实测结果 |
@@ -90,6 +102,6 @@
 
 - **没有压测多机部署。** 所有数字都是单机 loopback，8.37/s 是测试过的本机配置中的最高端到端吞吐。
 - **没有长稳测试。** 没有 24 小时曲线，内存增长未知。
-- **真实云端模型延迟未入历史压测。** `v1.0.0` 已实现 OpenAI 兼容客户端（`openai_llm.py`）、token 指标/预算与畸形参数回灌并通过 `MockTransport` 单测；历史压测与默认 CI 仍走 `LocalLLM` 桩，真实云端延迟需配线上 key 后实测。
+- **批量压测仍用 `LocalLLM` 桩。** `v1.0.1` 已完成 `qwen-plus` 真实云端模型多步沙箱任务延迟与 token 实测（2.49s–6.64s）；8.37/s 的端到端吞吐压测与默认 CI 仍使用 `LocalLLM`，以隔离执行平台自身开销与外部模型 API 波动。
 - **没有 TLS、没有反向代理、没有登录页、没有计费。**
 - **终端演练已生成 GIF。** `docs/images/demo.gif` 基于 `scripts/demo.sh` 与 `export_trace2eval.py` 实跑输出录制；带人声解说的长录像暂未录制。
