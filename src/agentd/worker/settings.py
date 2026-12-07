@@ -47,6 +47,7 @@ async def startup(ctx: dict[str, Any]) -> None:
     install_slow_query_logging(engine, slow_queries_worker, settings.slow_query_ms)
     maker = get_sessionmaker()
     ctx["db"] = maker
+    ctx["settings"] = settings
     ctx["workspace_manager"] = WorkspaceQuotaManager(
         settings.workspace_quota_root,
         block_mb=settings.workspace_disk_mb,

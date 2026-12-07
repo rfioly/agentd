@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 from ..agent.registry import ToolRegistry
+from ..config import Settings
 from ..sandbox.docker_sandbox import DockerSandbox
 from .fs_read import FsReadTool
 from .fs_write import FsWriteTool
 from .http_get import HttpGetTool
+from .knowledge_search import KnowledgeSearchTool
 from .python_exec import PythonExecTool
 from .sandboxed import create_worker_sandbox
 from .shell import ShellTool
@@ -29,4 +31,14 @@ def build_default_registry(sandbox: DockerSandbox | None = None) -> ToolRegistry
     registry.register(ShellTool(shared_sandbox))
     registry.register(HttpGetTool())
     registry.register(PythonExecTool(shared_sandbox))
+    return registry
+
+
+def build_registry(settings: Settings, sandbox: DockerSandbox | None = None) -> ToolRegistry:
+    """按配置构建工具注册表；仅当 contextd_url 与 contextd_api_key 非空时挂载 knowledge_search。"""
+    registry = build_default_registry(sandbox)
+    url = (settings.contextd_url or "").strip()
+    key = (settings.contextd_api_key or "").strip()
+    if url and key:
+        registry.register(KnowledgeSearchTool(url, key, budget=settings.contextd_timeout_budget))
     return registry

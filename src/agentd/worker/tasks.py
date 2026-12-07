@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..agent.llm import LLM
 from ..agent.loop import run_agent
+from ..config import Settings
 from ..core.constants import HEARTBEAT_INTERVAL, STALE_AFTER
 from ..core.logging import get_logger
 from ..core.metrics import quota_rejections_worker, task_duration, tasks_total
@@ -30,7 +31,7 @@ from ..sandbox.quota import WorkspaceQuotaManager
 from ..slot import acquire_execution_slot, purge_expired_slots, refresh_slot, release_slot
 from ..task_state import append_event, change_status
 from ..tools.base import ToolContext
-from ..tools.builtin import build_default_registry
+from ..tools.builtin import build_default_registry, build_registry
 from .local_llm import LocalLLM
 from .tool_calls import TOOL_COMPLETED, PendingToolCall, append_tool_call
 from .workspaces import task_workspace
@@ -301,7 +302,12 @@ async def run_agent_task(ctx: dict[str, Any], task_id: str) -> None:
                         required=require_workspace_quota,
                         sandbox=sandbox,
                     ) as workspace:
-                        tools = build_default_registry(sandbox)
+                        worker_settings = cast(Settings | None, ctx.get("settings"))
+                        tools = (
+                            build_registry(worker_settings, sandbox)
+                            if worker_settings is not None
+                            else build_default_registry(sandbox)
+                        )
                         tool_ctx = ToolContext(
                             task_id,
                             task.trace_id,

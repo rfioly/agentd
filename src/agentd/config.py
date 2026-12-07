@@ -73,6 +73,11 @@ class Settings(BaseSettings):
     llm_max_turns: int = Field(default=12, ge=1, le=50)
     llm_max_task_tokens: int | None = Field(default=None, ge=1)
 
+    # --- 可选 contextd 知识检索集成 ---
+    contextd_url: str | None = Field(default=None, description="可选 contextd 服务地址")
+    contextd_api_key: str | None = Field(default=None, description="可选 contextd Bearer API Key")
+    contextd_timeout_budget: float = Field(default=10.0, gt=0)
+
     # --- 超时（秒）---
     readyz_timeout: float = Field(default=2.0, description="/readyz 探测 DB/Redis 的超时")
 
