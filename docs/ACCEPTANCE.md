@@ -92,4 +92,4 @@
 - **没有长稳测试。** 没有 24 小时曲线，内存增长未知。
 - **真实云端模型延迟未入历史压测。** `v1.0.0` 已实现 OpenAI 兼容客户端（`openai_llm.py`）、token 指标/预算与畸形参数回灌并通过 `MockTransport` 单测；历史压测与默认 CI 仍走 `LocalLLM` 桩，真实云端延迟需配线上 key 后实测。
 - **没有 TLS、没有反向代理、没有登录页、没有计费。**
-- **没有录像。** 演示脚本 `scripts/demo.sh` 可复现，但没有存成视频文件。
+- **终端演练已生成 GIF。** `docs/images/demo.gif` 基于 `scripts/demo.sh` 与 `export_trace2eval.py` 实跑输出录制；带人声解说的长录像暂未录制。

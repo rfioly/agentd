@@ -1,6 +1,12 @@
 # agentd
 
-多租户 Agent 执行平台。给一个任务，平台在隔离沙箱里跑完，全程有事件流可回放。
+多租户 AI Agent 执行平台。任务进入队列后由异步 worker 调度，模型生成的命令与 Python 代码在隔离容器中执行，全程事件流可回放，支持导出至 [trace2eval](https://github.com/rfioly/trace2eval) 构建回归评测集。
+
+![架构总览](docs/images/architecture.png)
+
+### 实时演练（`scripts/demo.sh` + `export_trace2eval.py`）
+
+![实时演练](docs/images/demo.gif)
 
 ![控制台](docs/images/console-list.png)
 
